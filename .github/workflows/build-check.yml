@@ -41,14 +41,22 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Syntax check server entrypoint
-        run: node --check server.mjs
+      - name: Syntax check legacy archived server
+        run: |
+          if [ -f legacy/firebase-node/server.mjs ]; then
+            node --check legacy/firebase-node/server.mjs
+          fi
 
-      - name: Lint Firestore security rules
-        run: npx eslint firestore.rules
+      - name: Lint legacy Firestore security rules
+        run: |
+          if [ -f legacy/firebase-node/firestore.rules ]; then
+            npx eslint legacy/firebase-node/firestore.rules
+          fi
 
       - name: Build production bundle
         env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}

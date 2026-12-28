@@ -21,13 +21,27 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+// Transitional Firebase shim kept for legacy UI imports during the Supabase cutover window (7-14 days).
+// Source of truth is Supabase (`src/lib/supabase.ts`). Do NOT hardcode credentials here.
+const firebaseEnvConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'unconfigured-legacy-key',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'unconfigured-legacy-project',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:0:web:0',
+};
+const firestoreDatabaseId = import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)';
+
+export const isLegacyFirebaseConfigured = Boolean(
+  import.meta.env.VITE_FIREBASE_API_KEY && import.meta.env.VITE_FIREBASE_PROJECT_ID,
+);
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'phamnamub1996@gmail.com';
 export const BOOTSTRAP_ADMIN_UID = 'vLb30CBb7bMTLsYgBCjZCgBc3c53';
 export const USERNAME_AUTH_DOMAIN = 'member.vinclub.app';
 
-const app = initializeApp(firebaseConfig);
+const app = initializeApp(firebaseEnvConfig);
 
 function createRealtimeFirestore(): Firestore {
   try {
@@ -38,10 +52,10 @@ function createRealtimeFirestore(): Firestore {
           tabManager: persistentMultipleTabManager(),
         }),
       },
-      firebaseConfig.firestoreDatabaseId,
+      firestoreDatabaseId,
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return getFirestore(app, firestoreDatabaseId);
   }
 }
 
@@ -202,11 +216,12 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 async function testConnection(): Promise<void> {
+  if (!isLegacyFirebaseConfigured) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.error('Please check your legacy Firebase configuration.');
     }
   }
 }

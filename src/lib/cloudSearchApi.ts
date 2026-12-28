@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { getSupabaseAuthHeaders, getSupabaseFunctionsUrl } from './supabase';
 
 export type CloudSearchCategory = 'feature' | 'project' | 'news' | 'utility';
 
@@ -49,19 +49,10 @@ export interface ProjectCatalogSyncPayload {
   isOpen?: boolean;
 }
 
-async function getAuthHeaders(): Promise<Record<string, string> | null> {
-  const user = auth.currentUser;
-  if (!user) return null;
-  try {
-    const token = await user.getIdToken();
-    if (!token) return null;
-    return {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    };
-  } catch {
-    return null;
-  }
+function resolveSearchUrl(path: string): string | null {
+  const base = getSupabaseFunctionsUrl();
+  if (!base) return null;
+  return `${base}${path}`;
 }
 
 export async function fetchCloudUnifiedSearch(params: {
@@ -70,7 +61,7 @@ export async function fetchCloudUnifiedSearch(params: {
   limit?: number;
   signal?: AbortSignal;
 }): Promise<CloudSearchResponse | null> {
-  const headers = await getAuthHeaders();
+  const headers = await getSupabaseAuthHeaders();
   if (!headers) return null;
 
   const qs = new URLSearchParams();
@@ -78,7 +69,10 @@ export async function fetchCloudUnifiedSearch(params: {
   if (params.category && params.category !== 'all') qs.set('category', params.category);
   if (params.limit) qs.set('limit', String(params.limit));
 
-  const res = await fetch(`/api/search?${qs.toString()}`, {
+  const endpoint = resolveSearchUrl(`/search?${qs.toString()}`);
+  if (!endpoint) return null;
+
+  const res = await fetch(endpoint, {
     method: 'GET',
     headers,
     signal: params.signal,
@@ -104,11 +98,12 @@ export async function recordCloudSearchHistory(payload: {
   selectedLabel?: string;
   selectedAction?: string;
 }): Promise<CloudSearchHistoryEntry | null> {
-  const headers = await getAuthHeaders();
-  if (!headers) return null;
+  const headers = await getSupabaseAuthHeaders();
+  const endpoint = resolveSearchUrl('/search/history');
+  if (!headers || !endpoint) return null;
 
   try {
-    const res = await fetch('/api/search/history', {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -122,11 +117,12 @@ export async function recordCloudSearchHistory(payload: {
 }
 
 export async function deleteCloudSearchHistoryItem(historyId: number): Promise<boolean> {
-  const headers = await getAuthHeaders();
-  if (!headers) return false;
+  const headers = await getSupabaseAuthHeaders();
+  const endpoint = resolveSearchUrl(`/search/history/${historyId}`);
+  if (!headers || !endpoint) return false;
 
   try {
-    const res = await fetch(`/api/search/history/${historyId}`, {
+    const res = await fetch(endpoint, {
       method: 'DELETE',
       headers,
     });
@@ -139,11 +135,12 @@ export async function deleteCloudSearchHistoryItem(historyId: number): Promise<b
 }
 
 export async function clearCloudSearchHistory(): Promise<boolean> {
-  const headers = await getAuthHeaders();
-  if (!headers) return false;
+  const headers = await getSupabaseAuthHeaders();
+  const endpoint = resolveSearchUrl('/search/history');
+  if (!headers || !endpoint) return false;
 
   try {
-    const res = await fetch('/api/search/history', {
+    const res = await fetch(endpoint, {
       method: 'DELETE',
       headers,
     });
@@ -159,11 +156,12 @@ export async function syncCloudSearchProjects(
   projects: ProjectCatalogSyncPayload[],
 ): Promise<boolean> {
   if (!projects.length) return false;
-  const headers = await getAuthHeaders();
-  if (!headers) return false;
+  const headers = await getSupabaseAuthHeaders();
+  const endpoint = resolveSearchUrl('/search/sync');
+  if (!headers || !endpoint) return false;
 
   try {
-    const res = await fetch('/api/search/sync', {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({ projects }),

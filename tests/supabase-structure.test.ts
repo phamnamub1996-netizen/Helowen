@@ -1,0 +1,191 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = process.cwd();
+
+const EXPECTED_TABLES = [
+  'users',
+  'investment_projects',
+  'investment_contracts',
+  'transactions',
+  'notifications',
+  'search_catalog_items',
+  'search_history',
+  'search_analytics_daily',
+  'qr_sessions',
+  'interest_logs',
+  'ledger_entries',
+  'cskh_messages',
+  'direct_messages',
+  'wheel_days',
+  'admin_audit_logs',
+  'project_statuses',
+  'push_subscriptions',
+] as const;
+
+const EXPECTED_FUNCTIONS = [
+  'health',
+  'search',
+  'daily-interest',
+  'admin-ops',
+  'wheel',
+  'push',
+] as const;
+
+function readText(relPath: string): string {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
+
+test('Supabase CLI layout files and archived legacy folder exist', () => {
+  const requiredFiles = [
+    'supabase/config.toml',
+    'supabase/seed.sql',
+    'supabase/migrations/20260101000001_initial_schema.sql',
+    'supabase/migrations/20260101000002_enable_rls_and_policies.sql',
+    'supabase/migrations/20260101000003_full_domain_tables.sql',
+    'supabase/migrations/20260101000004_ledger_and_atomic_rpcs.sql',
+    'supabase/migrations/20260101000005_storage_buckets_rls.sql',
+    'supabase/functions/deno.json',
+    'supabase/functions/_shared/cors.ts',
+    'supabase/functions/_shared/auth.ts',
+    'src/lib/supabase.ts',
+    'legacy/firebase-node/server.mjs',
+    'legacy/firebase-node/firestore.rules',
+    'docs/ARCHITECTURE.md',
+    'docs/SUPABASE_DEPLOY.md',
+    '.github/workflows/supabase-ci.yml',
+  ];
+
+  for (const fn of EXPECTED_FUNCTIONS) {
+    requiredFiles.push(`supabase/functions/${fn}/index.ts`, `supabase/functions/${fn}/deno.json`);
+  }
+
+  for (const rel of requiredFiles) {
+    assert.equal(
+      fs.existsSync(path.join(ROOT, rel)),
+      true,
+      `Missing required file: ${rel}`,
+    );
+  }
+
+  assert.equal(
+    fs.existsSync(path.join(ROOT, 'server.mjs')),
+    false,
+    'Root server.mjs must be archived under legacy/firebase-node/ to prevent dual execution',
+  );
+});
+
+test('SQL migrations are numbered in order and cover all 17 tables with RLS enabled', () => {
+  const migrationsDir = path.join(ROOT, 'supabase/migrations');
+  const sqlFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+
+  assert.ok(sqlFiles.length >= 5, 'Expected at least 5 SQL migration files');
+  for (const file of sqlFiles) {
+    assert.match(file, /^\d{14}_[a-z0-9_]+\.sql$/, `Invalid migration filename: ${file}`);
+  }
+
+  const combinedSql = sqlFiles
+    .map((f) => fs.readFileSync(path.join(migrationsDir, f), 'utf8'))
+    .join('\n');
+
+  for (const table of EXPECTED_TABLES) {
+    assert.match(
+      combinedSql,
+      new RegExp(`CREATE TABLE IF NOT EXISTS public\\.${table}\\b`, 'i'),
+      `Missing CREATE TABLE for public.${table}`,
+    );
+    assert.match(
+      combinedSql,
+      new RegExp(`ALTER TABLE public\\.${table} ENABLE ROW LEVEL SECURITY;`, 'i'),
+      `Missing ENABLE ROW LEVEL SECURITY for public.${table}`,
+    );
+  }
+
+  for (const bucket of ['receipts', 'kyc-docs', 'cskh-attachments']) {
+    assert.ok(combinedSql.includes(`'${bucket}'`), `Missing Storage bucket: ${bucket}`);
+  }
+});
+
+test('No hardcoded SERVICE_ROLE_KEY or JWT secrets in active source or supabase files', () => {
+  const targets = [
+    'supabase/functions/_shared/auth.ts',
+    'supabase/functions/_shared/cors.ts',
+    ...EXPECTED_FUNCTIONS.map((fn) => `supabase/functions/${fn}/index.ts`),
+    'src/lib/supabase.ts',
+    'src/lib/serverOpsApi.ts',
+    'src/lib/cloudSearchApi.ts',
+    'src/lib/pwaPush.ts',
+    'src/firebase.ts',
+  ];
+
+  for (const rel of targets) {
+    const content = readText(rel);
+    assert.equal(
+      /eyJhbGciOi[A-Za-z0-9_-]{10,}/.test(content),
+      false,
+      `Potential hardcoded JWT detected in ${rel}`,
+    );
+    assert.equal(
+      /SERVICE_ROLE_KEY\s*=\s*['"][^'"]{8,}['"]/.test(content),
+      false,
+      `Potential hardcoded SERVICE_ROLE_KEY detected in ${rel}`,
+    );
+  }
+});
+
+test('.gitignore and .env.example follow Supabase & GitHub standards', () => {
+  const gitignore = readText('.gitignore');
+  for (const pattern of ['node_modules', '.env', 'supabase/.temp', 'dist']) {
+    assert.ok(gitignore.includes(pattern), `.gitignore missing pattern: ${pattern}`);
+  }
+
+  const envExample = readText('.env.example');
+  for (const key of [
+    'VITE_SUPABASE_URL=',
+    'VITE_SUPABASE_ANON_KEY=',
+    'SUPABASE_URL=',
+    'SUPABASE_ANON_KEY=',
+    'SUPABASE_SERVICE_ROLE_KEY=',
+    'ALLOWED_ORIGINS=',
+    'CRON_SECRET=',
+    'VAPID_PUBLIC_KEY=',
+  ]) {
+    assert.ok(envExample.includes(key), `.env.example missing placeholder: ${key}`);
+  }
+  assert.equal(
+    /VITE_SUPABASE_SERVICE_ROLE_KEY/i.test(envExample),
+    false,
+    'SERVICE_ROLE_KEY must never be exposed with VITE_ prefix',
+  );
+});
+
+test('Confirmed business invariants & Supabase SSOT rules remain intact', () => {
+  const qrView = readText('src/components/admin-v2/QrStudioView.tsx');
+  assert.ok(qrView.includes('10 phút'), 'QR Studio 10-minute validity notice must be preserved');
+
+  const cskhPage = readText('src/components/CskhPage.tsx');
+  assert.ok(cskhPage.includes('cskh_support_avatar'), 'CSKH avatar import must be preserved');
+  assert.ok(cskhPage.includes('Trực tuyến 24/7'), 'CSKH 24/7 online status must be preserved');
+
+  const dailyEdge = readText('supabase/functions/daily-interest/index.ts');
+  assert.ok(dailyEdge.includes('08:00-10:00 GMT+7'), 'Randomized 08:00-10:00 GMT+7 window must be set');
+  assert.ok(dailyEdge.includes('settle_daily_interest_user'), 'Edge function must call atomic RPC');
+
+  const clientInterest = readText('src/services/dailyInterestService.ts');
+  assert.equal(
+    clientInterest.includes('runTransaction'),
+    false,
+    'Client-side Firestore daily interest settlement must be disabled',
+  );
+
+  const adminEdge = readText('supabase/functions/admin-ops/index.ts');
+  assert.ok(
+    adminEdge.includes('admin_delete_user_cascade') && adminEdge.includes('auth.admin.deleteUser'),
+    'User deletion must sync Supabase Auth + DB cascade via admin-ops',
+  );
+});

@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { getSupabaseAccessToken, getSupabaseFunctionsUrl } from './supabase';
 import type { CardTier, DirectInboxMessage, Voucher } from '../types';
 
 export interface ServerWheelSpinRecord {
@@ -40,6 +40,8 @@ export interface SpinWheelResponse {
 export interface AdminDeleteUserResponse {
   ok: true;
   uid: string;
+  userId?: number;
+  authDeleted?: boolean;
   deletedSubdocs: number;
   deletedDirectMessages: number;
   deletedNotifications: number;
@@ -83,20 +85,37 @@ export class ServerOpsError extends Error {
   }
 }
 
-async function getBearerHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new ServerOpsError('Vui lòng đăng nhập lại để thực hiện thao tác bảo mật.', 401);
+function resolveFunctionUrl(path: string): string {
+  const base = getSupabaseFunctionsUrl();
+  if (!base) {
+    throw new ServerOpsError(
+      'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY để gọi Supabase Edge Functions.',
+      503,
+      'SUPABASE_NOT_CONFIGURED',
+    );
   }
-  const token = await user.getIdToken();
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+async function getBearerHeaders(): Promise<Record<string, string>> {
+  const token = await getSupabaseAccessToken();
+  if (!token) {
+    throw new ServerOpsError(
+      'Vui lòng đăng nhập lại (Supabase Auth) để thực hiện thao tác bảo mật.',
+      401,
+      'AUTH_REQUIRED',
+    );
+  }
+  const anonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
+    ...(anonKey ? { apikey: anonKey } : {}),
   };
 }
 
-async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+async function requestJson<T>(functionPath: string, init: RequestInit): Promise<T> {
+  const res = await fetch(resolveFunctionUrl(functionPath), init);
   let data: Record<string, unknown> = {};
   try {
     data = (await res.json()) as Record<string, unknown>;
@@ -107,7 +126,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
     const message =
       typeof data.error === 'string' && data.error.trim().length > 0
         ? data.error
-        : `Lỗi máy chủ (${res.status}).`;
+        : `Lỗi máy chủ Supabase (${res.status}).`;
     const code = typeof data.code === 'string' ? data.code : undefined;
     throw new ServerOpsError(message, res.status, code);
   }
@@ -116,7 +135,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
 
 export async function fetchServerWheelState(): Promise<ServerWheelState> {
   const headers = await getBearerHeaders();
-  const res = await requestJson<{ ok: true; wheelState: ServerWheelState }>('/api/wheel/state', {
+  const res = await requestJson<{ ok: true; wheelState: ServerWheelState }>('/wheel/state', {
     method: 'GET',
     headers,
   });
@@ -125,7 +144,7 @@ export async function fetchServerWheelState(): Promise<ServerWheelState> {
 
 export async function buyServerWheelSpin(): Promise<BuyWheelSpinResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<BuyWheelSpinResponse>('/api/wheel/buy-spin', {
+  return requestJson<BuyWheelSpinResponse>('/wheel/buy-spin', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -134,7 +153,7 @@ export async function buyServerWheelSpin(): Promise<BuyWheelSpinResponse> {
 
 export async function spinServerWheel(): Promise<SpinWheelResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<SpinWheelResponse>('/api/wheel/spin', {
+  return requestJson<SpinWheelResponse>('/wheel/spin', {
     method: 'POST',
     headers,
     body: JSON.stringify({}),
@@ -143,14 +162,25 @@ export async function spinServerWheel(): Promise<SpinWheelResponse> {
 
 export async function deleteUserViaServer(uid: string): Promise<AdminDeleteUserResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminDeleteUserResponse>(
-    `/api/admin/users/${encodeURIComponent(uid)}/delete`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    },
-  );
+  const res = await requestJson<{
+    ok: true;
+    userId?: number;
+    uid: string;
+    authDeleted?: boolean;
+  }>(`/admin-ops/users/${encodeURIComponent(uid)}/delete`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  return {
+    ok: true,
+    uid: res.uid,
+    userId: res.userId,
+    authDeleted: res.authDeleted,
+    deletedSubdocs: 0,
+    deletedDirectMessages: 0,
+    deletedNotifications: 0,
+  };
 }
 
 export async function approvePointRequestViaServer(
@@ -158,14 +188,33 @@ export async function approvePointRequestViaServer(
   txId: string,
 ): Promise<AdminTxDecisionResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminTxDecisionResponse>(
-    `/api/admin/transactions/${encodeURIComponent(uid)}/${encodeURIComponent(txId)}/approve`,
+  const res = await requestJson<{ ok: true; result?: Record<string, unknown> }>(
+    `/admin-ops/transactions/${encodeURIComponent(txId)}/transition`,
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({}),
+      body: JSON.stringify({ status: 'verified' }),
     },
   );
+  const row = res.result ?? {};
+  return {
+    ok: true,
+    uid,
+    txId,
+    status: 'completed',
+    points: Number(row.new_balance ?? row.balance_after ?? 0),
+    tier: (row.tier as CardTier | undefined) ?? 'member',
+    note: 'Đã đối soát & phê duyệt qua Supabase Ledger RPC.',
+    notice: {
+      id: `notice_tx_${txId}`,
+      title: 'Giao dịch đã được phê duyệt',
+      content: 'Số dư đã được cập nhật nguyên tử vào sổ cái bất biến.',
+      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      date: new Date().toISOString().slice(0, 10),
+      isRead: false,
+      type: 'in',
+    } as unknown as DirectInboxMessage,
+  };
 }
 
 export async function rejectPointRequestViaServer(
@@ -174,26 +223,62 @@ export async function rejectPointRequestViaServer(
   reason?: string,
 ): Promise<AdminTxDecisionResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminTxDecisionResponse>(
-    `/api/admin/transactions/${encodeURIComponent(uid)}/${encodeURIComponent(txId)}/reject`,
+  await requestJson<{ ok: true; result?: Record<string, unknown> }>(
+    `/admin-ops/transactions/${encodeURIComponent(txId)}/transition`,
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ status: 'rejected', reason }),
     },
   );
+  return {
+    ok: true,
+    uid,
+    txId,
+    status: 'failed',
+    points: 0,
+    tier: 'member',
+    note: reason || 'Giao dịch bị từ chối sau khi đối soát.',
+    notice: {
+      id: `notice_tx_${txId}`,
+      title: 'Giao dịch bị từ chối',
+      content: reason || 'Vui lòng kiểm tra lại biên lai hoặc liên hệ CSKH 24/7.',
+      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      date: new Date().toISOString().slice(0, 10),
+      isRead: false,
+      type: 'system',
+    } as unknown as DirectInboxMessage,
+  };
 }
 
 export async function approveKycViaServer(uid: string): Promise<AdminKycDecisionResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminKycDecisionResponse>(
-    `/api/admin/kyc/${encodeURIComponent(uid)}/approve`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-    },
-  );
+  const res = await requestJson<{
+    ok: true;
+    uid: string;
+    kycStatus: 'verified' | 'unverified';
+    kycRejectReason: string | null;
+  }>(`/admin-ops/kyc/${encodeURIComponent(uid)}/decision`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ status: 'verified' }),
+  });
+  return {
+    ok: true,
+    uid: res.uid,
+    kycStatus: res.kycStatus,
+    kycApprovedAt: Date.now(),
+    kycRejectReason: null,
+    notice: {
+      id: `notice_kyc_${res.uid}`,
+      title: 'Xác thực KYC thành công',
+      content: 'Hồ sơ định danh của bạn đã được phê duyệt.',
+      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      date: new Date().toISOString().slice(0, 10),
+      isRead: false,
+      type: 'system',
+    } as unknown as DirectInboxMessage,
+  };
 }
 
 export async function rejectKycViaServer(
@@ -201,14 +286,32 @@ export async function rejectKycViaServer(
   reason?: string,
 ): Promise<AdminKycDecisionResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminKycDecisionResponse>(
-    `/api/admin/kyc/${encodeURIComponent(uid)}/reject`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ reason }),
-    },
-  );
+  const res = await requestJson<{
+    ok: true;
+    uid: string;
+    kycStatus: 'verified' | 'unverified';
+    kycRejectReason: string | null;
+  }>(`/admin-ops/kyc/${encodeURIComponent(uid)}/decision`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ status: 'unverified', reason }),
+  });
+  return {
+    ok: true,
+    uid: res.uid,
+    kycStatus: res.kycStatus,
+    kycApprovedAt: null,
+    kycRejectReason: res.kycRejectReason,
+    notice: {
+      id: `notice_kyc_${res.uid}`,
+      title: 'Cần bổ sung hồ sơ KYC',
+      content: res.kycRejectReason || 'Ảnh CCCD chưa rõ nét hoặc thông tin chưa khớp.',
+      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      date: new Date().toISOString().slice(0, 10),
+      isRead: false,
+      type: 'system',
+    } as unknown as DirectInboxMessage,
+  };
 }
 
 export async function updateUserTierViaServer(
@@ -216,12 +319,29 @@ export async function updateUserTierViaServer(
   tier: CardTier | 'auto',
 ): Promise<AdminUpdateTierResponse> {
   const headers = await getBearerHeaders();
-  return requestJson<AdminUpdateTierResponse>(
-    `/api/admin/users/${encodeURIComponent(uid)}/tier`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ tier }),
-    },
-  );
+  const res = await requestJson<{
+    ok: true;
+    uid: string;
+    tier: CardTier;
+    tierLockedByAdmin: boolean;
+  }>(`/admin-ops/users/${encodeURIComponent(uid)}/tier`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ tier }),
+  });
+  return {
+    ok: true,
+    uid: res.uid,
+    tier: res.tier,
+    tierLockedByAdmin: res.tierLockedByAdmin,
+    notice: {
+      id: `notice_tier_${res.uid}`,
+      title: 'Cập nhật hạng thẻ hội viên',
+      content: `Hạng thẻ hiện tại của bạn: ${res.tier.toUpperCase()}.`,
+      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+      date: new Date().toISOString().slice(0, 10),
+      isRead: false,
+      type: 'system',
+    } as unknown as DirectInboxMessage,
+  };
 }

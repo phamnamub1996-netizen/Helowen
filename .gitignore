@@ -1,9 +1,17 @@
 node_modules
 dist
+dist-ssr
+*.tsbuildinfo
 
 # Thư mục nội bộ & dữ liệu runtime
 .aistudio/
 .data/
+
+# Supabase CLI local & file tạm
+supabase/.temp/
+supabase/.branches/
+supabase/functions/.env
+supabase/functions/.env.*
 
 # File xem thử, tạo lại từ bản build
 vinclub-preview.html

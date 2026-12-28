@@ -1,4 +1,4 @@
-import { auth } from '../firebase';
+import { getSupabaseAccessToken, getSupabaseFunctionsUrl } from './supabase';
 
 export type PushPermissionState = NotificationPermission | 'unsupported';
 
@@ -204,20 +204,22 @@ function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
-async function getFirebaseIdToken(): Promise<string | null> {
-  try {
-    const user = auth.currentUser;
-    if (!user) return null;
-    return await user.getIdToken();
-  } catch {
-    return null;
-  }
+function resolvePushUrl(subPath: string): string | null {
+  const base = getSupabaseFunctionsUrl();
+  if (!base) return null;
+  return `${base}/push${subPath}`;
+}
+
+async function getAccessToken(): Promise<string | null> {
+  return getSupabaseAccessToken();
 }
 
 async function fetchVapidPublicKey(forceRefresh = false): Promise<string | null> {
   if (cachedVapidPublicKey && !forceRefresh) return cachedVapidPublicKey;
+  const endpoint = resolvePushUrl('/public-key');
+  if (!endpoint) return null;
   try {
-    const res = await fetch('/api/push/public-key', { cache: 'no-store' });
+    const res = await fetch(endpoint, { cache: 'no-store' });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; publicKey?: string };
     if (data?.ok && typeof data.publicKey === 'string' && data.publicKey.length > 20) {
@@ -367,14 +369,15 @@ export async function subscribeDeviceToWebPush(): Promise<SubscribeWebPushResult
       });
     }
 
-    const idToken = await getFirebaseIdToken();
-    if (!idToken) {
+    const idToken = await getAccessToken();
+    const subscribeUrl = resolvePushUrl('/subscribe');
+    if (!idToken || !subscribeUrl) {
       lastSubscribedEndpoint = subscription.endpoint;
       notifyPushStatusListeners();
       return { ok: true, status: 'subscribed' };
     }
 
-    const res = await fetch('/api/push/subscribe', {
+    const res = await fetch(subscribeUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -421,7 +424,7 @@ export async function subscribeDeviceToWebPush(): Promise<SubscribeWebPushResult
 export async function syncExistingPushSubscription(): Promise<void> {
   if (typeof window === 'undefined' || !isPushManagerSupported()) return;
   if (Notification.permission !== 'granted') return;
-  const idToken = await getFirebaseIdToken();
+  const idToken = await getAccessToken();
   if (!idToken) return;
   await subscribeDeviceToWebPush().catch(() => undefined);
 }
@@ -432,9 +435,10 @@ export async function unsubscribeDeviceFromWebPush(): Promise<boolean> {
     const reg = await navigator.serviceWorker.getRegistration('/');
     const sub = await reg?.pushManager?.getSubscription();
     const endpoint = sub?.endpoint || lastSubscribedEndpoint;
-    const idToken = await getFirebaseIdToken();
-    if (endpoint && idToken) {
-      await fetch('/api/push/unsubscribe', {
+    const idToken = await getAccessToken();
+    const unsubscribeUrl = resolvePushUrl('/unsubscribe');
+    if (endpoint && idToken && unsubscribeUrl) {
+      await fetch(unsubscribeUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -462,8 +466,9 @@ export async function dispatchServerWebPush(
   payload: ServerWebPushPayload,
 ): Promise<{ ok: boolean; delivered: number }> {
   try {
-    const idToken = await getFirebaseIdToken();
-    if (!idToken) return { ok: false, delivered: 0 };
+    const idToken = await getAccessToken();
+    const sendUrl = resolvePushUrl('/send');
+    if (!idToken || !sendUrl) return { ok: false, delivered: 0 };
 
     const safeImage =
       payload.image &&
@@ -472,7 +477,7 @@ export async function dispatchServerWebPush(
         ? payload.image
         : undefined;
 
-    const res = await fetch('/api/push/send', {
+    const res = await fetch(sendUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -506,11 +511,15 @@ export async function sendTestBackgroundPush(
   delaySeconds = 5,
 ): Promise<{ ok: boolean; scheduled?: boolean; delaySeconds?: number; error?: string }> {
   try {
-    const idToken = await getFirebaseIdToken();
+    const idToken = await getAccessToken();
+    const testUrl = resolvePushUrl('/test');
     if (!idToken) {
       return { ok: false, error: 'Vui lòng đăng nhập tài khoản trước khi gửi thử thông báo.' };
     }
-    const res = await fetch('/api/push/test', {
+    if (!testUrl) {
+      return { ok: false, error: 'Chưa cấu hình máy chủ thông báo Supabase.' };
+    }
+    const res = await fetch(testUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
