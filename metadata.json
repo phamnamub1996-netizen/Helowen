@@ -1,0 +1,6 @@
+{
+  "name": "VinClub — Đặc quyền hội viên",
+  "description": "Ứng dụng hội viên VinClub quản lý hạng thẻ, số dư VNĐ, ưu đãi hệ sinh thái Vinhomes, VinFast, Vinpearl và lịch sử lợi nhuận.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
