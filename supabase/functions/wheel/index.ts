@@ -67,7 +67,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: user } = await supabase
     .from('users')
-    .select('id, uid, tier, available_balance, account_locked')
+    .select('id, uid, tier, available_balance, vouchers, account_locked')
     .eq('auth_user_id', caller.id)
     .maybeSingle();
 
@@ -78,82 +78,104 @@ Deno.serve(async (req: Request) => {
     return jsonResponse(req, 403, { ok: false, error: 'Tài khoản đang bị tạm khóa.' });
   }
 
-  const [{ data: wheelDay }, { data: deposits }] = await Promise.all([
-    supabase
-      .from('wheel_days')
-      .select('*')
-      .eq('user_id', user.id)
-      .eq('day_key', dayKey)
-      .maybeSingle(),
-    supabase
-      .from('transactions')
-      .select('amount_vnd')
-      .eq('user_id', user.id)
-      .eq('kind', 'deposit')
-      .eq('tx_date', dayKey)
-      .in('status', ['verified', 'completed']),
-  ]);
+  const loadState = async () => {
+    const [{ data: wheelDay }, { data: deposits }] = await Promise.all([
+      supabase
+        .from('wheel_days')
+        .select('*')
+        .eq('user_id', user.id)
+        .eq('day_key', dayKey)
+        .maybeSingle(),
+      supabase
+        .from('transactions')
+        .select('amount_vnd')
+        .eq('user_id', user.id)
+        .eq('kind', 'deposit')
+        .eq('tx_date', dayKey)
+        .in('status', ['verified', 'completed']),
+    ]);
 
-  const dailyTopUpAmount = (deposits ?? []).reduce(
-    (sum, row) => sum + Math.max(0, Number(row.amount_vnd ?? 0)),
-    0,
-  );
-  const milestoneSpins = milestoneSpinsForDeposit(dailyTopUpAmount);
-  const extraSpins = Number(wheelDay?.extra_spins ?? 0);
-  const spinsUsed = Number(wheelDay?.spins_used ?? 0);
-  const history = Array.isArray(wheelDay?.history) ? wheelDay.history : [];
+    const dailyTopUpAmount = (deposits ?? []).reduce(
+      (sum, row) => sum + Math.max(0, Number(row.amount_vnd ?? 0)),
+      0,
+    );
+    const milestoneSpins = milestoneSpinsForDeposit(dailyTopUpAmount);
+    const extraSpins = Number(wheelDay?.extra_spins ?? 0);
+    const spinsUsed = Number(wheelDay?.spins_used ?? 0);
+    const history = Array.isArray(wheelDay?.history) ? wheelDay.history : [];
 
-  const statePayload = (nextExtra = extraSpins, nextUsed = spinsUsed, nextHistory = history) => ({
-    dayKey,
-    dailyTopUpAmount,
-    milestoneSpins,
-    extraSpins: nextExtra,
-    spinsUsed: nextUsed,
-    availableSpins: Math.max(0, milestoneSpins + nextExtra - nextUsed),
-    history: nextHistory,
-  });
+    return {
+      dayKey,
+      dailyTopUpAmount,
+      milestoneSpins,
+      extraSpins,
+      spinsUsed,
+      availableSpins: Math.max(0, milestoneSpins + extraSpins - spinsUsed),
+      history,
+    };
+  };
 
   if (subPath === 'state' && req.method === 'GET') {
-    return jsonResponse(req, 200, { ok: true, wheelState: statePayload() });
+    return jsonResponse(req, 200, { ok: true, wheelState: await loadState() });
   }
 
   if (subPath === 'buy-spin' && req.method === 'POST') {
-    const balance = Number(user.available_balance ?? 0);
-    if (balance < EXTRA_SPIN_COST) {
-      return jsonResponse(req, 400, { ok: false, error: 'Số dư không đủ để đổi lượt quay.' });
+    const { data, error } = await supabase.rpc('wheel_buy_spin_atomic', {
+      p_user_id: user.id,
+      p_day_key: dayKey,
+      p_cost: EXTRA_SPIN_COST,
+    });
+    if (error) {
+      return jsonResponse(req, 400, { ok: false, error: error.message });
     }
-    const nextExtra = extraSpins + 1;
-    await supabase.from('wheel_days').upsert(
-      { user_id: user.id, day_key: dayKey, extra_spins: nextExtra, spins_used: spinsUsed, history },
-      { onConflict: 'user_id,day_key' },
-    );
+    const row = Array.isArray(data) ? data[0] : data;
+    const baseState = await loadState();
+    const extraSpins = Number(row?.extra_spins ?? baseState.extraSpins);
+    const spinsUsed = Number(row?.spins_used ?? baseState.spinsUsed);
     return jsonResponse(req, 200, {
       ok: true,
-      points: balance - EXTRA_SPIN_COST,
-      tier: user.tier,
-      wheelState: statePayload(nextExtra, spinsUsed, history),
+      points: Number(row?.new_balance ?? user.available_balance),
+      tier: String(row?.new_tier ?? user.tier),
+      wheelState: {
+        ...baseState,
+        extraSpins,
+        spinsUsed,
+        availableSpins: Math.max(0, baseState.milestoneSpins + extraSpins - spinsUsed),
+        history: Array.isArray(row?.history) ? row.history : baseState.history,
+      },
     });
   }
 
   if (subPath === 'spin' && req.method === 'POST') {
-    if (milestoneSpins + extraSpins - spinsUsed <= 0) {
-      return jsonResponse(req, 400, { ok: false, error: 'Chưa có lượt quay khả dụng.' });
-    }
     const prizeIndex = pickWeightedPrizeIndex();
     const prize = WHEEL_PRIZES[prizeIndex];
-    const nextUsed = spinsUsed + 1;
     const label =
       prize.kind === 'points'
         ? `+${prize.amount.toLocaleString('vi-VN')} đ`
         : prize.kind === 'voucher'
           ? prize.title
           : 'Chúc may mắn lần sau';
-    const nextHistory = [{ id: Date.now(), label, time: timeStr, kind: prize.kind }, ...history].slice(0, 50);
 
-    await supabase.from('wheel_days').upsert(
-      { user_id: user.id, day_key: dayKey, extra_spins: extraSpins, spins_used: nextUsed, history: nextHistory },
-      { onConflict: 'user_id,day_key' },
-    );
+    const { data, error } = await supabase.rpc('wheel_spin_settle_atomic', {
+      p_user_id: user.id,
+      p_day_key: dayKey,
+      p_prize_id: prize.id,
+      p_prize_kind: prize.kind,
+      p_amount: prize.kind === 'points' ? prize.amount : 0,
+      p_label: label,
+      p_time_str: timeStr,
+      p_voucher_title: prize.kind === 'voucher' ? prize.title : null,
+    });
+
+    if (error) {
+      return jsonResponse(req, 400, { ok: false, error: error.message });
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    const dailyTopUpAmount = Number(row?.daily_topup ?? 0);
+    const milestoneSpins = Number(row?.milestone_spins ?? 0);
+    const extraSpins = Number(row?.extra_spins ?? 0);
+    const spinsUsed = Number(row?.spins_used ?? 0);
 
     return jsonResponse(req, 200, {
       ok: true,
@@ -161,7 +183,18 @@ Deno.serve(async (req: Request) => {
       prizeId: prize.id,
       kind: prize.kind,
       amount: prize.kind === 'points' ? prize.amount : undefined,
-      wheelState: statePayload(extraSpins, nextUsed, nextHistory),
+      points: Number(row?.new_balance ?? user.available_balance),
+      tier: String(row?.new_tier ?? user.tier),
+      vouchers: Array.isArray(row?.vouchers) ? row.vouchers : [],
+      wheelState: {
+        dayKey,
+        dailyTopUpAmount,
+        milestoneSpins,
+        extraSpins,
+        spinsUsed,
+        availableSpins: Math.max(0, milestoneSpins + extraSpins - spinsUsed),
+        history: Array.isArray(row?.history) ? row.history : [],
+      },
     });
   }
 

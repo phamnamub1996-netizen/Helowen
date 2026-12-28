@@ -4,10 +4,10 @@
 
 ## Cấu trúc thư mục
 
-- `src/` — Mã nguồn frontend (React + TS) kết nối Supabase qua `src/lib/supabase.ts`, `src/lib/serverOpsApi.ts`, `src/lib/cloudSearchApi.ts`, `src/lib/pwaPush.ts`.
+- `src/` — Mã nguồn frontend (React + TS) kết nối Supabase qua `src/lib/supabase.ts`, `src/lib/supabaseAuth.ts`, `src/lib/supabaseData.ts`, `src/lib/serverOpsApi.ts`, `src/lib/cloudSearchApi.ts`, `src/lib/pwaPush.ts`.
 - `supabase/` — Cấu trúc chuẩn Supabase CLI:
   - `config.toml` — Cấu hình local stack & từng Edge Function (`verify_jwt`).
-  - `migrations/` — 5 SQL migrations đánh số thứ tự (`000001`–`000005`): schema đầy đủ 17 bảng, RLS, ledger bất biến, RPC giao dịch nguyên tử (`FOR UPDATE`), và Storage private buckets.
+  - `migrations/` — 6 SQL migrations đánh số thứ tự (`000001`–`000006`): schema đầy đủ 17 bảng, RLS, ledger bất biến, RPC giao dịch nguyên tử (`FOR UPDATE`, bao gồm vòng quay may mắn & hợp đồng đầu tư), và Storage private buckets.
   - `seed.sql` — Dữ liệu khởi tạo idempotent (11 dự án đầu tư + 21 mục tìm kiếm).
   - `functions/` — 6 Edge Functions Deno (`health`, `search`, `daily-interest`, `admin-ops`, `wheel`, `push`) kèm `deno.json`.
 - `legacy/firebase-node/` — Lưu trữ riêng `server.mjs`, `firestore.rules`, `src/server/`, `src/middleware/`, `src/lib/firebase-admin.ts` (không còn chạy song song trên nhánh chính).
@@ -31,7 +31,7 @@ npm run build      # Đóng gói production vào dist/
 ```bash
 # Yêu cầu Docker Desktop & Supabase CLI
 supabase start               # Khởi động Postgres, Auth, Storage, Studio (http://127.0.0.1:54323)
-supabase db reset            # Chạy lại 5 migrations + seed.sql từ đầu
+supabase db reset            # Chạy lại 6 migrations + seed.sql từ đầu
 supabase functions serve     # Chạy thử 6 Edge Functions ở local
 ```
 

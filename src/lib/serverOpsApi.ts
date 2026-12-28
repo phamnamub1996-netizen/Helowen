@@ -345,3 +345,34 @@ export async function updateUserTierViaServer(
     } as unknown as DirectInboxMessage,
   };
 }
+
+export async function settleContractViaServer(contractKey: string): Promise<{
+  ok: true;
+  contractId: number;
+  status: string;
+  payoutAmount: number;
+  newBalance: number;
+  newTier: CardTier;
+  alreadySettled: boolean;
+}> {
+  const headers = await getBearerHeaders();
+  const res = await requestJson<{ ok: true; result?: Record<string, unknown> }>(
+    `/admin-ops/contracts/${encodeURIComponent(contractKey)}/settle`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    },
+  );
+  const row = res.result ?? {};
+  return {
+    ok: true,
+    contractId: Number(row.contract_id ?? 0),
+    status: String(row.status ?? 'completed'),
+    payoutAmount: Number(row.payout_amount ?? 0),
+    newBalance: Number(row.new_balance ?? 0),
+    newTier: (row.new_tier as CardTier | undefined) ?? 'member',
+    alreadySettled: Boolean(row.already_settled),
+  };
+}
+

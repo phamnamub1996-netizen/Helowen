@@ -1,30 +1,54 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
   BOOTSTRAP_ADMIN_UID,
+  extractUsernameFromAuthEmail as extractUsernameFromFirebaseEmail,
+  isMemberSyncEligible as isFirebaseMemberSyncEligible,
+  onAppAuthStateChanged,
+  signInWithSupabaseGoogle as firebaseSignInWithGoogle,
+  signOutSupabase as firebaseSignOut,
+  type AppAuthUser as User,
+} from '../lib/supabaseAuth';
+import { getSupabaseClient } from '../lib/supabase';
+import {
+  fetchSupabaseCskhMessages,
+  fetchSupabaseMyProfile,
+  fetchSupabaseProjects,
+} from '../lib/supabaseData';
+import {
   OperationType,
   auth,
   changeFirebaseUserPassword,
   db,
-  extractUsernameFromFirebaseEmail,
   handleFirestoreError,
-  isFirebaseMemberSyncEligible,
   registerWithFirebaseUsername,
   signInWithFirebaseUsername,
-  signInWithGoogle as firebaseSignInWithGoogle,
-  signOutFirebase as firebaseSignOut,
 } from '../firebase';
+
+// Zero-Firebase compatibility shims for legacy Firestore realtime listener calls.
+// Single Source of Truth is Supabase Auth + Postgres/Edge Functions.
+type Unsubscribe = () => void;
+interface CompatDocSnapshot {
+  readonly id: string;
+  exists: () => boolean;
+  data: () => Record<string, unknown>;
+}
+interface CompatQuerySnapshot {
+  readonly empty: boolean;
+  readonly docs: CompatDocSnapshot[];
+  forEach: (cb: (docSnap: CompatDocSnapshot) => void) => void;
+}
+const collection = (..._args: unknown[]) => ({ path: '' });
+const doc = (..._args: unknown[]) => ({ path: '', id: '' });
+const limit = (..._args: unknown[]) => ({ kind: 'limit' });
+const orderBy = (..._args: unknown[]) => ({ kind: 'orderBy' });
+const query = (..._args: unknown[]) => ({ path: '' });
+const where = (..._args: unknown[]) => ({ kind: 'where' });
+const onSnapshot = (
+  _ref: unknown,
+  _onNext: (snap: CompatDocSnapshot & CompatQuerySnapshot) => void,
+  _onError?: (err: unknown) => void,
+): Unsubscribe => () => undefined;
 import * as seed from '../data/account';
 import {
   DEFAULT_ADMIN_CSKH_QUICK_REPLIES,
@@ -713,7 +737,8 @@ export function useAccount() {
   // Theo dõi trạng thái xác thực Firebase Auth và khởi tạo hồ sơ hội viên trên Firestore.
   useEffect(() => {
     let cancelled = false;
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    const unsubscribe = onAppAuthStateChanged(async (user) => {
+      auth.currentUser = user;
       if (cancelled) return;
       if (!user) {
         remoteUserIdsRef.current.clear();
@@ -1265,6 +1290,240 @@ export function useAccount() {
       unsubs.forEach((u) => u());
     };
   }, [authReady, firebaseUser, isFirebaseAdmin, commitShared, readUnsyncedProfileUids]);
+
+  // Đồng bộ đọc + Postgres Realtime thật từ Supabase (Single Source of Truth, không ghi số dư/lãi trên client).
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!authReady || !firebaseUser || !supabase) return undefined;
+    const uid = firebaseUser.uid;
+    let cancelled = false;
+
+    const mapSupabaseTxStatus = (raw: unknown): PointEntry['status'] => {
+      if (raw === 'pending' || raw === 'reviewing') return 'pending';
+      if (raw === 'rejected' || raw === 'failed') return 'failed';
+      return 'completed';
+    };
+
+    const syncFromSupabase = async () => {
+      try {
+        const [profile, remoteProjects, remoteCskh] = await Promise.all([
+          fetchSupabaseMyProfile(),
+          fetchSupabaseProjects(),
+          fetchSupabaseCskhMessages(100),
+        ]);
+        if (cancelled) return;
+
+        if (remoteProjects.length > 0) {
+          const mappedProjects = remoteProjects.map((row) =>
+            firestoreDocToProject(String(row.project_key ?? row.id), {
+              id: String(row.project_key ?? row.id),
+              brand: row.brand,
+              name: row.name,
+              location: row.location,
+              scaleText: row.scale_text,
+              subtitle: row.subtitle,
+              rateLabel: row.profit_rate_label,
+              profitRateNum: row.profit_rate_num,
+              durationText: row.duration_text,
+              durationMinutes: row.duration_minutes,
+              minInvestment: Number(row.min_investment ?? 0),
+              maxInvestment: Number(row.max_investment ?? 0),
+              progressPercent: Number(row.progress_percent ?? 0),
+              isOpen: row.is_open !== false,
+              sortOrder: Number(row.sort_order ?? 100),
+            }),
+          );
+          const nextStatuses: Record<string, boolean> = {};
+          mappedProjects.forEach((p) => {
+            nextStatuses[p.id] = p.isOpen !== false;
+          });
+          commitShared((prev) => ({
+            ...prev,
+            projects: mappedProjects,
+            projectsInitialized: true,
+            projectStatuses: nextStatuses,
+          }));
+        }
+
+        if (!profile) return;
+        const appUserId = Number(profile.id);
+        const [{ data: txRows }, { data: contractRows }, { data: interestRows }] =
+          await Promise.all([
+            supabase
+              .from('transactions')
+              .select('id, tx_key, tx_code, kind, status, title, amount_vnd, channel, note, tx_date, tx_time, created_at')
+              .eq('user_id', appUserId)
+              .order('created_at', { ascending: false })
+              .limit(50),
+            supabase
+              .from('investment_contracts')
+              .select('id, contract_key, contract_code, reconciliation_code, brand, project_name, principal, expected_profit, profit_rate_str, duration_text, payment_method, status, signed_at, maturity_at, start_date, maturity_date, image, payment_terms, duration_minutes, reconciliation_status')
+              .eq('user_id', appUserId)
+              .order('signed_at', { ascending: false })
+              .limit(50),
+            supabase
+              .from('interest_logs')
+              .select('id, idempotency_key, payout_date, tier, base_balance, rate_percent, amount_vnd, status, triggered_by, scheduled_at, created_at')
+              .eq('user_id', appUserId)
+              .order('payout_date', { ascending: false })
+              .limit(60),
+          ]);
+        if (cancelled) return;
+
+        const mappedHistory: PointEntry[] = (txRows ?? []).map((row) => ({
+          id: String(row.tx_key ?? row.id),
+          title: String(row.title ?? 'Giao dịch'),
+          date: String(row.tx_date ?? String(row.created_at ?? '').slice(0, 10)),
+          time: row.tx_time ? String(row.tx_time) : undefined,
+          points: Number(row.amount_vnd ?? 0),
+          kind:
+            row.kind === 'deposit' ||
+            row.kind === 'withdraw' ||
+            row.kind === 'interest' ||
+            row.kind === 'investment'
+              ? (row.kind === 'investment' ? 'other' : row.kind)
+              : 'other',
+          status: mapSupabaseTxStatus(row.status),
+          txCode: row.tx_code ? String(row.tx_code) : undefined,
+          vndAmount: Math.abs(Number(row.amount_vnd ?? 0)),
+          channel: row.channel ? String(row.channel) : undefined,
+          note: row.note ? String(row.note) : undefined,
+        }));
+
+        const mappedInvestments: InvestmentRecord[] = (contractRows ?? []).map((row) =>
+          firestoreDocToInvestment(String(row.contract_key ?? row.id), {
+            id: String(row.contract_key ?? row.id),
+            userId: uid,
+            contractCode: row.contract_code,
+            reconciliationCode: row.reconciliation_code,
+            brand: row.brand,
+            projectName: row.project_name,
+            amount: Number(row.principal ?? 0),
+            principal: Number(row.principal ?? 0),
+            expectedProfit: Number(row.expected_profit ?? 0),
+            profitRateStr: row.profit_rate_str,
+            durationText: row.duration_text,
+            durationMinutes: row.duration_minutes,
+            paymentMethod:
+              row.payment_method === 'vpoint' || row.payment_method === 'bank'
+                ? row.payment_method
+                : 'wallet',
+            paymentTerms: row.payment_terms,
+            startDate: row.start_date,
+            maturityDate: row.maturity_date,
+            signedAt: row.signed_at ? Date.parse(String(row.signed_at)) : Date.now(),
+            maturityAt: row.maturity_at ? Date.parse(String(row.maturity_at)) : undefined,
+            image: row.image,
+            status: row.status === 'completed' ? 'completed' : 'active',
+            reconciliationStatus:
+              row.reconciliation_status === 'pending' ? 'pending' : 'reconciled',
+          }),
+        );
+
+        const mappedInterestLogs: InterestLogRecord[] = (interestRows ?? []).map((row) => ({
+          id: String(row.idempotency_key ?? row.id),
+          userId: uid,
+          idempotencyKey: String(row.idempotency_key ?? row.id),
+          date: String(row.payout_date ?? ''),
+          tier:
+            row.tier === 'gold' || row.tier === 'platinum' || row.tier === 'diamond'
+              ? row.tier
+              : 'member',
+          baseBalance: Number(row.base_balance ?? 0),
+          rate: Number(row.rate_percent ?? 0),
+          amount: Number(row.amount_vnd ?? 0),
+          status: row.status === 'paid' ? 'paid' : 'skipped',
+          triggeredBy: row.triggered_by === 'admin' ? 'admin' : 'cron',
+          scheduledAt: row.scheduled_at ? String(row.scheduled_at) : undefined,
+          createdAt: row.created_at ? Date.parse(String(row.created_at)) : Date.now(),
+        }));
+
+        const mappedCskh: CskhChatMessage[] = remoteCskh.map((row) => {
+          const paths = Array.isArray(row.attachment_paths) ? row.attachment_paths : [];
+          return {
+            id: String(row.msg_key ?? row.id),
+            userId: uid,
+            from: row.sender_role === 'admin' ? 'admin' : 'user',
+            senderName: String(row.sender_name ?? 'CSKH'),
+            text: String(row.body ?? ''),
+            timeLabel: String(row.time_label ?? '00:00'),
+            timestamp: row.sent_at ? Date.parse(String(row.sent_at)) : Date.now(),
+            images: paths
+              .filter((p): p is string => typeof p === 'string' && p.length > 0)
+              .map((url, idx) => ({ id: `img_${row.id}_${idx}`, url, name: `attachment-${idx + 1}` })),
+          };
+        });
+
+        const availableBalance = Math.max(0, Number(profile.available_balance ?? 0));
+        const lockedBalance = Math.max(0, Number(profile.locked_project_balance ?? 0));
+        const totalProfit = Math.max(0, Number(profile.total_profit_accumulated ?? 0));
+        const nextTier: CardTier =
+          profile.tier === 'gold' || profile.tier === 'platinum' || profile.tier === 'diamond'
+            ? profile.tier
+            : 'member';
+
+        remoteUserIdsRef.current.add(uid);
+        commitShared((prev) => ({
+          ...prev,
+          users: prev.users.map((u) =>
+            u.id === uid
+              ? {
+                  ...u,
+                  points: availableBalance,
+                  tier: nextTier,
+                  lockedProjectBalance: lockedBalance,
+                  totalProfitAccumulated: totalProfit,
+                  dailyInterestEnabled: Boolean(profile.daily_interest_enabled),
+                  accountLocked: Boolean(profile.account_locked),
+                  withdrawLocked: Boolean(profile.withdraw_locked),
+                  history: mappedHistory,
+                  investments: mappedInvestments,
+                  interestLogs: mappedInterestLogs,
+                }
+              : u,
+          ),
+          cskhMessages: [
+            ...prev.cskhMessages.filter((m) => m.userId !== uid),
+            ...mappedCskh,
+          ],
+        }));
+      } catch {
+        // Giữ nguyên dữ liệu hiện tại nếu mạng hoặc RLS tạm gián đoạn
+      }
+    };
+
+    void syncFromSupabase();
+
+    const channel = supabase
+      .channel(`vinclub_ssot_${uid}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_projects' }, () => {
+        void syncFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_statuses' }, () => {
+        void syncFromSupabase();
+      })
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      void supabase.removeChannel(channel);
+    };
+  }, [authReady, firebaseUser, commitShared]);
 
   // Lắng nghe cấu hình mã giới thiệu công khai (hoạt động cả trước khi đăng nhập để xác thực trang đăng ký).
   useEffect(() => {

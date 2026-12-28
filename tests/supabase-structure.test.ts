@@ -47,10 +47,14 @@ test('Supabase CLI layout files and archived legacy folder exist', () => {
     'supabase/migrations/20260101000003_full_domain_tables.sql',
     'supabase/migrations/20260101000004_ledger_and_atomic_rpcs.sql',
     'supabase/migrations/20260101000005_storage_buckets_rls.sql',
+    'supabase/migrations/20260101000006_wheel_and_contract_rpcs.sql',
+    'supabase/migrations/20260101000007_wallet_gift_withdraw_rpcs.sql',
     'supabase/functions/deno.json',
     'supabase/functions/_shared/cors.ts',
     'supabase/functions/_shared/auth.ts',
     'src/lib/supabase.ts',
+    'src/lib/supabaseAuth.ts',
+    'src/lib/supabaseData.ts',
     'legacy/firebase-node/server.mjs',
     'legacy/firebase-node/firestore.rules',
     'docs/ARCHITECTURE.md',
@@ -84,7 +88,7 @@ test('SQL migrations are numbered in order and cover all 17 tables with RLS enab
     .filter((f) => f.endsWith('.sql'))
     .sort();
 
-  assert.ok(sqlFiles.length >= 5, 'Expected at least 5 SQL migration files');
+  assert.ok(sqlFiles.length >= 6, 'Expected at least 6 SQL migration files');
   for (const file of sqlFiles) {
     assert.match(file, /^\d{14}_[a-z0-9_]+\.sql$/, `Invalid migration filename: ${file}`);
   }
@@ -117,6 +121,8 @@ test('No hardcoded SERVICE_ROLE_KEY or JWT secrets in active source or supabase 
     'supabase/functions/_shared/cors.ts',
     ...EXPECTED_FUNCTIONS.map((fn) => `supabase/functions/${fn}/index.ts`),
     'src/lib/supabase.ts',
+    'src/lib/supabaseAuth.ts',
+    'src/lib/supabaseData.ts',
     'src/lib/serverOpsApi.ts',
     'src/lib/cloudSearchApi.ts',
     'src/lib/pwaPush.ts',
@@ -182,10 +188,106 @@ test('Confirmed business invariants & Supabase SSOT rules remain intact', () => 
     false,
     'Client-side Firestore daily interest settlement must be disabled',
   );
+  assert.ok(
+    clientInterest.includes('payout_date'),
+    'dailyInterestService must query payout_date matching migration 000003',
+  );
 
   const adminEdge = readText('supabase/functions/admin-ops/index.ts');
   assert.ok(
     adminEdge.includes('admin_delete_user_cascade') && adminEdge.includes('auth.admin.deleteUser'),
     'User deletion must sync Supabase Auth + DB cascade via admin-ops',
+  );
+  assert.ok(
+    adminEdge.includes('[a-zA-Z0-9_:-]'),
+    'admin-ops must validate identifiers before PostgREST .or() filters',
+  );
+
+  const pushEdge = readText('supabase/functions/push/index.ts');
+  assert.ok(
+    pushEdge.includes("subPath === 'send'") && pushEdge.includes("subPath === 'test'"),
+    'push Edge Function must implement /send and /test routes',
+  );
+  assert.ok(
+    pushEdge.includes('[a-zA-Z0-9_:-]'),
+    'push Edge Function must validate targetUserId before PostgREST .or() filters',
+  );
+
+  const contractPayout = readText('src/services/contractPayoutService.ts');
+  assert.equal(
+    /firebase\/firestore|runTransaction/.test(contractPayout),
+    false,
+    'contractPayoutService must not execute client-side Firestore balance writes',
+  );
+
+  const profitHistory = readText('src/services/profitHistoryService.ts');
+  assert.equal(
+    /firebase\/firestore/.test(profitHistory),
+    false,
+    'profitHistoryService must read from Supabase instead of Firestore',
+  );
+  assert.ok(
+    profitHistory.includes('investment_contracts') && profitHistory.includes('payout_date'),
+    'profitHistoryService must read investment_contracts and interest_logs.payout_date',
+  );
+
+  const errorBoundary = readText('src/components/FirebaseErrorBoundary.tsx');
+  assert.ok(
+    errorBoundary.includes('signOutSupabase'),
+    'FirebaseErrorBoundary must sign out via Supabase Auth',
+  );
+});
+
+test('Zero Firebase SDK imports remain in the 5 migrated source files', () => {
+  const migratedFiles = [
+    'src/firebase.ts',
+    'src/components/admin-v2/vinclubAdapter.ts',
+    'src/hooks/useVinClubNotifications.ts',
+    'src/lib/firestoreSync.ts',
+    'src/hooks/useAccount.ts',
+  ];
+
+  const firebaseImportPattern = /from\s+['"]firebase\/(app|auth|firestore|storage|functions)['"]/;
+
+  for (const rel of migratedFiles) {
+    const content = readText(rel);
+    assert.equal(
+      firebaseImportPattern.test(content),
+      false,
+      `Forbidden Firebase SDK import found in ${rel}`,
+    );
+  }
+
+  const firestoreSync = readText('src/lib/firestoreSync.ts');
+  assert.equal(
+    firestoreSync.includes('member_uid'),
+    false,
+    'firestoreSync must query public.users.uid (not non-existent member_uid)',
+  );
+  assert.ok(
+    firestoreSync.includes('createInvestmentContractAtomic') &&
+      firestoreSync.includes('approveKycViaServer') &&
+      firestoreSync.includes('updateUserTierViaServer') &&
+      firestoreSync.includes('redeemGiftAtomic(') &&
+      firestoreSync.includes('withdrawRequestAtomic(') &&
+      firestoreSync.includes('settleContractViaServer(') &&
+      firestoreSync.includes('approvePointRequestViaServer(') &&
+      firestoreSync.includes('rejectPointRequestViaServer(') &&
+      firestoreSync.includes('updateMyPresence(') &&
+      firestoreSync.includes('appendSignedContractIdsSelf('),
+    'firestoreSync must route all money, KYC, tier, contract, status, and presence ops to real Supabase RPC / Edge Functions',
+  );
+  assert.equal(
+    /payload\.(availableBalance|points)\s*=|userPatch\.(availableBalance|points)\s*=/.test(
+      firestoreSync,
+    ),
+    false,
+    'firestoreSync must not write balances directly from client',
+  );
+
+  const useAccount = readText('src/hooks/useAccount.ts');
+  assert.ok(
+    useAccount.includes('postgres_changes') && useAccount.includes('fetchSupabaseMyProfile'),
+    'useAccount must sync read-only state via Supabase Postgres Realtime',
   );
 });

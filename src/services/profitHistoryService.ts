@@ -1,11 +1,7 @@
-import { collection, doc, getDoc, getDocs, limit, orderBy, query } from 'firebase/firestore';
-import { auth, db } from '../firebase';
-import {
-  firestoreDocToInterestLog,
-  firestoreDocToInvestment,
-} from '../lib/firestoreSync';
+import { getSupabaseClient } from '../lib/supabase';
 import {
   computeLockedProjectBalance,
+  DAILY_INTEREST_RATES,
   DAILY_INTEREST_TIER_LABELS,
   getTierForAvailableBalance,
 } from './dailyInterestService';
@@ -323,80 +319,171 @@ export function buildProfitHistorySummary(
   };
 }
 
+function mapSupabaseContractRow(row: Record<string, unknown>): InvestmentRecord {
+  const rawBrand = String(row.brand ?? 'Quỹ VinGroup');
+  const brand: InvestmentBrand =
+    rawBrand === 'Vinhomes' ||
+    rawBrand === 'VinFast' ||
+    rawBrand === 'Vinpearl' ||
+    rawBrand === 'Quỹ VinGroup'
+      ? rawBrand
+      : 'Quỹ VinGroup';
+  const rawMethod = String(row.payment_method ?? 'wallet');
+  const paymentMethod: InvestmentRecord['paymentMethod'] =
+    rawMethod === 'bank' || rawMethod === 'vpoint' ? rawMethod : 'wallet';
+  const signedAtMs = row.signed_at ? Date.parse(String(row.signed_at)) : Date.now();
+  return {
+    id: String(row.contract_key ?? row.id),
+    projectName: String(row.project_name ?? ''),
+    brand,
+    amount: Math.max(0, Math.floor(Number(row.principal ?? 0))),
+    expectedProfit: Math.max(0, Math.floor(Number(row.expected_profit ?? 0))),
+    profitRateStr: String(row.profit_rate_str ?? ''),
+    durationText: String(row.duration_text ?? ''),
+    startDate: String(row.start_date ?? ''),
+    maturityDate: String(row.maturity_date ?? ''),
+    status: row.status === 'completed' ? 'completed' : 'active',
+    contractCode: String(row.contract_code ?? row.contract_key ?? ''),
+    reconciliationCode: String(row.reconciliation_code ?? ''),
+    paymentMethod,
+    paymentTerms: typeof row.payment_terms === 'string' ? row.payment_terms : undefined,
+    image: typeof row.image === 'string' ? row.image : '',
+    signedAt: Number.isFinite(signedAtMs) ? signedAtMs : Date.now(),
+  } as InvestmentRecord;
+}
+
+function mapSupabaseInterestRow(
+  row: Record<string, unknown>,
+  fallbackUid: string,
+): InterestLogRecord {
+  const rawTier = row.tier;
+  const tier: CardTier =
+    rawTier === 'diamond' || rawTier === 'platinum' || rawTier === 'gold' || rawTier === 'member'
+      ? rawTier
+      : 'member';
+  const createdAt = row.created_at ? Date.parse(String(row.created_at)) : Date.now();
+  return {
+    id: String(row.idempotency_key ?? row.id),
+    userId: fallbackUid,
+    idempotencyKey: String(row.idempotency_key ?? row.id),
+    date: String(row.payout_date ?? ''),
+    tier,
+    baseBalance: Math.max(0, Math.floor(Number(row.base_balance ?? 0))),
+    rate: Number(row.rate_percent ?? DAILY_INTEREST_RATES[tier]),
+    amount: Math.max(0, Math.floor(Number(row.amount_vnd ?? 0))),
+    status: row.status === 'paid' ? 'paid' : 'skipped',
+    triggeredBy:
+      row.triggered_by === 'cron' || row.triggered_by === 'admin' ? row.triggered_by : undefined,
+    scheduledAt: typeof row.scheduled_at === 'string' ? row.scheduled_at : undefined,
+    createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+  };
+}
+
 /**
- * Đọc bổ sung lịch sử đầu tư từ Firestore với rào chắn chặt theo `auth.currentUser.uid`.
+ * Đọc bổ sung lịch sử hợp đồng đầu tư từ Supabase `investment_contracts` (RLS khóa theo hội viên).
  */
 export async function fetchUidScopedInvestments(
   requestedUid: string | null | undefined,
 ): Promise<{ records: InvestmentRecord[] | null; uidScoped: boolean }> {
-  const authedUid = auth.currentUser?.uid ?? null;
-  if (!requestedUid || !authedUid || requestedUid !== authedUid) {
+  const supabase = getSupabaseClient();
+  if (!supabase || !requestedUid) {
     return { records: null, uidScoped: false };
   }
 
   try {
-    const colRef = collection(db, 'users', authedUid, 'investments');
-    const snap = await getDocs(query(colRef, orderBy('createdAt', 'desc'), limit(50)));
-    const records = snap.docs.map((docSnap) =>
-      firestoreDocToInvestment(docSnap.id, docSnap.data() as Record<string, unknown>),
-    );
-    return { records, uidScoped: true };
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session?.user?.id) {
+      return { records: null, uidScoped: false };
+    }
+    const { data, error } = await supabase
+      .from('investment_contracts')
+      .select(
+        'id, contract_key, contract_code, reconciliation_code, brand, project_name, principal, expected_profit, profit_rate_str, duration_text, payment_method, payment_terms, image, status, signed_at, start_date, maturity_date',
+      )
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (error || !data) {
+      return { records: null, uidScoped: false };
+    }
+    return {
+      records: data.map((row) => mapSupabaseContractRow(row as Record<string, unknown>)),
+      uidScoped: true,
+    };
   } catch {
     return { records: null, uidScoped: false };
   }
 }
 
 /**
- * Đọc trọn bộ số dư khả dụng, vốn khóa gói dự án, lãi lũy kế, hợp đồng và nhật ký lãi 09:00
- * trực tiếp từ Firestore theo `auth.currentUser.uid` (chặn tuyệt đối đọc chéo uid).
+ * Đọc trọn bộ số dư khả dụng, vốn khóa gói dự án, lãi lũy kế, hợp đồng và nhật ký lãi ngày
+ * trực tiếp từ Supabase (RLS khóa theo `auth.uid()`).
  */
 export async function fetchUidScopedWalletSnapshot(
   requestedUid: string | null | undefined,
 ): Promise<UidScopedWalletSnapshot | null> {
-  const authedUid = auth.currentUser?.uid ?? null;
-  if (!requestedUid || !authedUid || requestedUid !== authedUid) {
+  const supabase = getSupabaseClient();
+  if (!supabase || !requestedUid) {
     return null;
   }
 
   try {
-    const [userSnap, invSnap, logSnap] = await Promise.all([
-      getDoc(doc(db, 'users', authedUid)),
-      getDocs(query(collection(db, 'users', authedUid, 'investments'), orderBy('createdAt', 'desc'), limit(50))),
-      getDocs(query(collection(db, 'users', authedUid, 'interest_logs'), orderBy('createdAt', 'desc'), limit(60))),
+    const { data: sessionData } = await supabase.auth.getSession();
+    const authUid = sessionData.session?.user?.id;
+    if (!authUid) {
+      return null;
+    }
+
+    const [userRes, invRes, logRes] = await Promise.all([
+      supabase
+        .from('users')
+        .select(
+          'available_balance, locked_project_balance, total_profit_accumulated, last_interest_date, tier',
+        )
+        .eq('auth_user_id', authUid)
+        .maybeSingle(),
+      supabase
+        .from('investment_contracts')
+        .select(
+          'id, contract_key, contract_code, reconciliation_code, brand, project_name, principal, expected_profit, profit_rate_str, duration_text, payment_method, payment_terms, image, status, signed_at, start_date, maturity_date',
+        )
+        .order('created_at', { ascending: false })
+        .limit(50),
+      supabase
+        .from('interest_logs')
+        .select(
+          'id, idempotency_key, payout_date, tier, base_balance, rate_percent, amount_vnd, status, triggered_by, scheduled_at, created_at',
+        )
+        .order('created_at', { ascending: false })
+        .limit(60),
     ]);
 
-    const userData = (userSnap.exists() ? userSnap.data() : {}) as Record<string, unknown>;
-    const investments = invSnap.docs.map((d) =>
-      firestoreDocToInvestment(d.id, d.data() as Record<string, unknown>),
+    if (userRes.error) {
+      return null;
+    }
+
+    const userData = (userRes.data ?? {}) as Record<string, unknown>;
+    const investments = (invRes.data ?? []).map((row) =>
+      mapSupabaseContractRow(row as Record<string, unknown>),
     );
-    const interestLogs = logSnap.docs.map((d) =>
-      firestoreDocToInterestLog(d.id, d.data() as Record<string, unknown>, authedUid),
+    const interestLogs = (logRes.data ?? []).map((row) =>
+      mapSupabaseInterestRow(row as Record<string, unknown>, requestedUid),
     );
 
-    const availableBalance =
-      typeof userData.availableBalance === 'number' && Number.isFinite(userData.availableBalance)
-        ? Math.max(0, Math.floor(userData.availableBalance))
-        : typeof userData.points === 'number' && Number.isFinite(userData.points)
-          ? Math.max(0, Math.floor(userData.points))
-          : 0;
-
+    const availableBalance = Math.max(0, Math.floor(Number(userData.available_balance ?? 0)));
     const lockedFromInvestments = computeLockedProjectBalance(investments);
     const lockedProjectBalance =
       lockedFromInvestments > 0
         ? lockedFromInvestments
-        : typeof userData.lockedProjectBalance === 'number' && Number.isFinite(userData.lockedProjectBalance)
-          ? Math.max(0, Math.floor(userData.lockedProjectBalance))
-          : 0;
+        : Math.max(0, Math.floor(Number(userData.locked_project_balance ?? 0)));
 
-    const totalProfitAccumulated =
-      typeof userData.totalProfitAccumulated === 'number' &&
-      Number.isFinite(userData.totalProfitAccumulated)
-        ? Math.max(0, Math.floor(userData.totalProfitAccumulated))
-        : interestLogs.filter((l) => l.status === 'paid').reduce((s, l) => s + l.amount, 0);
+    const totalProfitAccumulated = Math.max(
+      Math.max(0, Math.floor(Number(userData.total_profit_accumulated ?? 0))),
+      interestLogs.filter((l) => l.status === 'paid').reduce((s, l) => s + l.amount, 0),
+    );
 
     const lastInterestDate =
-      typeof userData.lastInterestDate === 'string' && userData.lastInterestDate.length === 10
-        ? userData.lastInterestDate
+      typeof userData.last_interest_date === 'string' && userData.last_interest_date.length === 10
+        ? userData.last_interest_date
         : interestLogs[0]?.date ?? null;
 
     const rawTier = userData.tier;

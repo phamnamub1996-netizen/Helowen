@@ -13,13 +13,15 @@ import {
 import { relations } from 'drizzle-orm';
 
 /**
- * 1. Hồ sơ hội viên VinClub đồng bộ theo Firebase Auth UID
+ * 1. Hồ sơ hội viên VinClub (SSOT: Supabase Auth UUID `auth_user_id` + `legacy_firebase_uid`)
  */
 export const users = pgTable(
   'users',
   {
     id: serial('id').primaryKey(),
     uid: text('uid').notNull().unique(),
+    authUserId: text('auth_user_id').unique(),
+    legacyFirebaseUid: text('legacy_firebase_uid').unique(),
     email: text('email').notNull(),
     displayName: text('display_name'),
     memberCode: text('member_code'),
@@ -32,9 +34,10 @@ export const users = pgTable(
       .notNull(),
     kycStatus: text('kyc_status').default('unverified').notNull(), // 'unverified' | 'pending' | 'verified'
     isOnline: boolean('is_online').default(false).notNull(),
-    lastActiveAt: timestamp('last_active_at'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    rowVersion: integer('row_version').default(1).notNull(),
+    lastActiveAt: timestamp('last_active_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     index('idx_users_tier').on(table.tier),
@@ -122,14 +125,18 @@ export const transactions = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     txCode: text('tx_code'),
     kind: text('kind').notNull(), // 'deposit' | 'withdraw' | 'interest' | 'investment' | 'other'
-    status: text('status').default('completed').notNull(), // 'pending' | 'completed' | 'failed'
+    status: text('status').default('completed').notNull(), // 'pending' | 'reviewing' | 'verified' | 'rejected' | 'completed' | 'failed'
     title: text('title').notNull(),
     amountVnd: bigint('amount_vnd', { mode: 'number' }).notNull(),
     balanceAfter: bigint('balance_after', { mode: 'number' }),
     channel: text('channel'),
     note: text('note'),
-    createdAt: timestamp('created_at').defaultNow().notNull(),
-    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    receiptPath: text('receipt_path'),
+    receiptSha256: text('receipt_sha256'),
+    txDate: text('tx_date'),
+    txTime: text('tx_time'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     index('idx_transactions_user_created').on(table.userId, table.createdAt),

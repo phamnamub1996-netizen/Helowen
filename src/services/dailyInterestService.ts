@@ -242,7 +242,7 @@ export async function fetchUidScopedInterestLogs(
     const { data, error } = await supabase
       .from('interest_logs')
       .select(
-        'id, idempotency_key, interest_date, tier, base_balance, rate_percent, amount_vnd, status, triggered_by, scheduled_at, created_at',
+        'id, idempotency_key, payout_date, tier, base_balance, rate_percent, amount_vnd, status, triggered_by, scheduled_at, created_at',
       )
       .order('created_at', { ascending: false })
       .limit(60);
@@ -261,7 +261,7 @@ export async function fetchUidScopedInterestLogs(
         id: String(row.idempotency_key ?? row.id),
         userId: requestedUid,
         idempotencyKey: String(row.idempotency_key ?? row.id),
-        date: String(row.interest_date ?? ''),
+        date: String(row.payout_date ?? ''),
         tier,
         baseBalance: Number(row.base_balance ?? 0),
         rate: Number(row.rate_percent ?? DAILY_INTEREST_RATES[tier]),

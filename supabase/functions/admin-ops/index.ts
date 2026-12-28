@@ -24,6 +24,10 @@ async function resolveUserByAnyId(supabase: ReturnType<typeof createServiceClien
     if (data) return data;
   }
 
+  if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(cleanId)) {
+    return null;
+  }
+
   const { data } = await supabase
     .from('users')
     .select('id, uid, auth_user_id, email, display_name, available_balance, tier')
@@ -93,11 +97,24 @@ Deno.serve(async (req: Request) => {
     }
 
     // 2. POST /admin-ops/transactions/:txId/transition
+    //    Hỗ trợ cả numeric ID hoặc tx_key để tương thích 1:1 với frontend.
     const txMatch = subPath.match(/^transactions\/([^/]+)\/transition$/);
     if (txMatch && req.method === 'POST') {
-      const txIdNum = Number(txMatch[1]);
+      const rawTxId = decodeURIComponent(txMatch[1]).trim();
+      let txIdNum = /^\d+$/.test(rawTxId) ? Number(rawTxId) : 0;
+      if (!txIdNum) {
+        if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(rawTxId)) {
+          return jsonResponse(req, 400, { ok: false, error: 'Invalid transaction ID' });
+        }
+        const { data: txRow } = await supabase
+          .from('transactions')
+          .select('id')
+          .eq('tx_key', rawTxId)
+          .maybeSingle();
+        txIdNum = Number(txRow?.id ?? 0);
+      }
       if (!Number.isInteger(txIdNum) || txIdNum <= 0) {
-        return jsonResponse(req, 400, { ok: false, error: 'Invalid transaction ID' });
+        return jsonResponse(req, 404, { ok: false, error: 'Transaction not found' });
       }
       const body = (await req.json().catch(() => ({}))) as { status?: string; reason?: string };
       const nextStatus = String(body.status ?? '').trim();
@@ -116,6 +133,25 @@ Deno.serve(async (req: Request) => {
         p_reason: typeof body.reason === 'string' ? body.reason.slice(0, 300) : null,
       });
 
+      if (error) {
+        return jsonResponse(req, 400, { ok: false, error: error.message });
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      return jsonResponse(req, 200, { ok: true, result: row });
+    }
+
+    // 2b. POST /admin-ops/contracts/:contractKey/settle
+    const settleMatch = subPath.match(/^contracts\/([^/]+)\/settle$/);
+    if (settleMatch && req.method === 'POST') {
+      const contractKey = decodeURIComponent(settleMatch[1]).trim();
+      if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(contractKey)) {
+        return jsonResponse(req, 400, { ok: false, error: 'Invalid contract key' });
+      }
+      const { data, error } = await supabase.rpc('settle_investment_contract_atomic', {
+        p_contract_key: contractKey,
+        p_actor_auth_id: caller.id,
+        p_actor_email: caller.email,
+      });
       if (error) {
         return jsonResponse(req, 400, { ok: false, error: error.message });
       }

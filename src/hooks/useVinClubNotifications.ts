@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Timestamp,
-  arrayUnion,
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  updateDoc,
-  where,
-  writeBatch,
-  type DocumentData,
-  type QuerySnapshot,
-  type Unsubscribe,
-} from 'firebase/firestore';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
+import { getSupabaseClient } from '../lib/supabase';
+import { markSupabaseNotificationRead } from '../lib/supabaseData';
+
+export interface TimestampLike {
+  toMillis: () => number;
+  seconds: number;
+  nanoseconds: number;
+}
+
+function makeTimestamp(ms: number): TimestampLike {
+  const safe = Number.isFinite(ms) ? ms : Date.now();
+  return {
+    toMillis: () => safe,
+    seconds: Math.floor(safe / 1000),
+    nanoseconds: (safe % 1000) * 1_000_000,
+  };
+}
+
+type DocumentData = Record<string, unknown>;
 import {
   formatBankingCommaNumber,
   formatShortVietnamTimestamp,
@@ -49,12 +50,13 @@ export interface VinClubNotification {
   // Trạng thái đọc & thời gian
   isRead: boolean;
   readByUserIds?: string[];
-  createdAt: Timestamp | null;
+  createdAt: TimestampLike | null;
   createdMs: number;
   source: 'firestore' | 'legacy';
+  dbNumericId?: number;
 }
 
-const NOTIFICATIONS_COLLECTION = 'notifications';
+const NOTIFICATIONS_TABLE = 'notifications';
 
 export function isNotificationReadForUser(
   item: VinClubNotification,
@@ -352,9 +354,10 @@ function mapFirestoreDoc(
       ? rawType
       : 'system';
 
-  const createdAt: Timestamp | null =
-    data.createdAt && typeof data.createdAt.toMillis === 'function'
-      ? (data.createdAt as Timestamp)
+  const maybeCreatedAt = data.createdAt as { toMillis?: unknown } | null | undefined;
+  const createdAt: TimestampLike | null =
+    maybeCreatedAt && typeof maybeCreatedAt.toMillis === 'function'
+      ? (maybeCreatedAt as TimestampLike)
       : null;
 
   const readByUserIds = Array.isArray(data.readByUserIds)
@@ -425,7 +428,7 @@ function mapLegacyDirectMessage(
       projectName: msg.projectName,
       badgeText,
       isRead,
-      createdAt: Timestamp.fromMillis(createdMs),
+      createdAt: makeTimestamp(createdMs),
       createdMs,
       source: 'legacy',
     };
@@ -445,7 +448,7 @@ function mapLegacyDirectMessage(
       badgeText: 'Đầu tư dự án',
       actionUrl: msg.projectId,
       isRead,
-      createdAt: Timestamp.fromMillis(createdMs),
+      createdAt: makeTimestamp(createdMs),
       createdMs,
       source: 'legacy',
     };
@@ -461,7 +464,7 @@ function mapLegacyDirectMessage(
       content: msg.body,
       badgeText: 'Nạp tiền · Từ chối',
       isRead,
-      createdAt: Timestamp.fromMillis(createdMs),
+      createdAt: makeTimestamp(createdMs),
       createdMs,
       source: 'legacy',
     };
@@ -485,7 +488,7 @@ function mapLegacyDirectMessage(
       badgeText: msg.id.startsWith('dm-upcoming-') ? 'SẮP MỞ NHẬN VỐN' : 'THÔNG BÁO DỰ ÁN',
       actionUrl: msg.projectId,
       isRead,
-      createdAt: Timestamp.fromMillis(createdMs),
+      createdAt: makeTimestamp(createdMs),
       createdMs,
       source: 'legacy',
     };
@@ -498,9 +501,61 @@ function mapLegacyDirectMessage(
     title: msg.title,
     content: msg.body,
     isRead,
-    createdAt: Timestamp.fromMillis(createdMs),
+    createdAt: makeTimestamp(createdMs),
     createdMs,
     source: 'legacy',
+  };
+}
+
+function mapSupabaseNotificationRow(
+  row: Record<string, unknown>,
+  activeUid: string,
+): VinClubNotification {
+  const rawType = typeof row.type === 'string' ? row.type : 'system';
+  const type: VinClubNotificationType =
+    rawType === 'in' || rawType === 'out' || rawType === 'project' || rawType === 'system'
+      ? rawType
+      : 'system';
+
+  const createdRaw = row.created_at;
+  const parsedMs =
+    typeof createdRaw === 'string'
+      ? Date.parse(createdRaw)
+      : typeof createdRaw === 'number' && Number.isFinite(createdRaw)
+        ? createdRaw
+        : Date.now();
+  const createdMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+
+  const isRead = Boolean(row.is_read);
+  const id =
+    typeof row.notif_key === 'string' && row.notif_key
+      ? row.notif_key
+      : row.id !== undefined && row.id !== null
+        ? String(row.id)
+        : `sb-${createdMs}`;
+  const targetScope = row.target_scope === 'all' ? 'all' : 'user';
+  const userId = targetScope === 'all' ? 'all' : activeUid;
+
+  const title =
+    typeof row.title === 'string' && row.title.trim() ? row.title.trim() : 'Thông báo VinClub';
+  const content = typeof row.content === 'string' ? row.content.trim() : '';
+
+  return {
+    id,
+    userId,
+    type,
+    title,
+    content,
+    amount: typeof row.amount_text === 'string' ? row.amount_text : undefined,
+    balance: typeof row.balance_text === 'string' ? row.balance_text : undefined,
+    account: typeof row.account_mask === 'string' ? row.account_mask : undefined,
+    projectName: typeof row.project_name === 'string' ? row.project_name : undefined,
+    badgeText: typeof row.badge_text === 'string' ? row.badge_text : undefined,
+    actionUrl: typeof row.action_url === 'string' ? row.action_url : undefined,
+    isRead,
+    createdAt: makeTimestamp(createdMs),
+    createdMs,
+    source: 'firestore',
   };
 }
 
@@ -584,115 +639,77 @@ export function useVinClubNotifications({
     };
   }, []);
 
-  // 1. Real-time Firestore listener trên collection `notifications` (cá nhân theo userId + dự án chung 'all')
+  // 1. Real-time Supabase Postgres Realtime listener trên bảng `public.notifications`
   useEffect(() => {
     isFirstSnapshotRef.current = true;
     knownFirestoreIdsRef.current = new Set();
     setActiveToast(null);
 
     const activeUid = currentUserId?.trim();
-    const canListen = Boolean(
-      enabled && activeUid && isFirebaseAuthenticated && auth.currentUser?.uid,
-    );
+    const supabase = getSupabaseClient();
+    const canListen = Boolean(enabled && activeUid && isFirebaseAuthenticated && supabase);
 
-    if (!canListen || !activeUid) {
+    if (!canListen || !activeUid || !supabase) {
       setFirestoreItems([]);
       setLoading(false);
       return undefined;
     }
 
     setLoading(true);
-    let activeUnsub: Unsubscribe | null = null;
     let cancelled = false;
 
-    const handleSnapshot = (snapshot: QuerySnapshot<DocumentData>) => {
-      if (cancelled) return;
-      const mapped = snapshot.docs
-        .map((docSnap) => mapFirestoreDoc(docSnap.id, docSnap.data(), activeUid))
-        .sort((a, b) => b.createdMs - a.createdMs);
-
-      if (isFirstSnapshotRef.current) {
-        mapped.forEach((item) => knownFirestoreIdsRef.current.add(item.id));
-        isFirstSnapshotRef.current = false;
-      } else {
-        let newestAdded: VinClubNotification | null = null;
-        snapshot.docChanges().forEach((change) => {
-          if (change.type === 'added') {
-            const parsed = mapFirestoreDoc(change.doc.id, change.doc.data(), activeUid);
-            if (!knownFirestoreIdsRef.current.has(parsed.id)) {
-              knownFirestoreIdsRef.current.add(parsed.id);
-              if (!newestAdded || parsed.createdMs >= newestAdded.createdMs) {
-                newestAdded = parsed;
-              }
-            }
-          }
-        });
-        if (newestAdded) {
-          triggerDropdownToast(newestAdded);
-        }
-      }
-
-      setFirestoreItems((prev) => {
-        if (
-          prev.length === mapped.length &&
-          prev.every(
-            (p, idx) =>
-              p.id === mapped[idx].id &&
-              p.isRead === mapped[idx].isRead &&
-              p.createdMs === mapped[idx].createdMs &&
-              p.title === mapped[idx].title &&
-              p.content === mapped[idx].content &&
-              p.badgeText === mapped[idx].badgeText &&
-              p.amount === mapped[idx].amount &&
-              p.balance === mapped[idx].balance &&
-              p.imageUrl === mapped[idx].imageUrl &&
-              p.projectName === mapped[idx].projectName,
+    const loadNotifications = async () => {
+      try {
+        const { data, error } = await supabase
+          .from(NOTIFICATIONS_TABLE)
+          .select(
+            'id, notif_key, target_scope, type, title, content, amount_text, balance_text, account_mask, project_name, badge_text, action_url, is_read, created_at',
           )
-        ) {
-          return prev;
-        }
-        return mapped;
-      });
-      setLoading(false);
-    };
-
-    const qOrdered = query(
-      collection(db, NOTIFICATIONS_COLLECTION),
-      where('userId', 'in', [activeUid, 'all']),
-      orderBy('createdAt', 'desc'),
-      limit(40),
-    );
-
-    activeUnsub = onSnapshot(
-      qOrdered,
-      handleSnapshot,
-      (err) => {
-        const code = (err as { code?: string })?.code ?? '';
-        // Nếu composite index (userId in + orderBy createdAt) chưa sẵn sàng, chuyển sang truy vấn dự phòng và sắp xếp phía client
-        if (code === 'failed-precondition' && !cancelled) {
-          const qFallback = query(
-            collection(db, NOTIFICATIONS_COLLECTION),
-            where('userId', 'in', [activeUid, 'all']),
-            limit(40),
-          );
-          activeUnsub = onSnapshot(
-            qFallback,
-            handleSnapshot,
-            (fallbackErr) => {
-              setLoading(false);
-              handleFirestoreError(fallbackErr, OperationType.LIST, NOTIFICATIONS_COLLECTION);
-            },
-          );
+          .order('created_at', { ascending: false })
+          .limit(40);
+        if (cancelled || error) {
+          setLoading(false);
           return;
         }
-        setLoading(false);
-        handleFirestoreError(err, OperationType.LIST, NOTIFICATIONS_COLLECTION);
-      },
-    );
+        const mapped = (data ?? [])
+          .map((row) => mapSupabaseNotificationRow(row as Record<string, unknown>, activeUid))
+          .sort((a, b) => b.createdMs - a.createdMs);
+
+        if (isFirstSnapshotRef.current) {
+          mapped.forEach((item) => knownFirestoreIdsRef.current.add(item.id));
+          isFirstSnapshotRef.current = false;
+        } else {
+          const newestAdded = mapped.find((item) => !knownFirestoreIdsRef.current.has(item.id));
+          mapped.forEach((item) => knownFirestoreIdsRef.current.add(item.id));
+          if (newestAdded) {
+            triggerDropdownToast(newestAdded);
+          }
+        }
+
+        setFirestoreItems(mapped);
+      } catch {
+        // Giữ nguyên danh sách hiện tại nếu mạng gián đoạn
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    void loadNotifications();
+
+    const channel = supabase
+      .channel(`vinclub-notifications-${activeUid}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: NOTIFICATIONS_TABLE },
+        () => {
+          void loadNotifications();
+        },
+      )
+      .subscribe();
 
     return () => {
       cancelled = true;
-      if (activeUnsub) activeUnsub();
+      void supabase.removeChannel(channel);
     };
   }, [currentUserId, enabled, isFirebaseAuthenticated, triggerDropdownToast]);
 
@@ -749,7 +766,7 @@ export function useVinClubNotifications({
     return notifications.filter((item) => !isNotificationReadForUser(item, uid)).length;
   }, [notifications, currentUserId]);
 
-  // 4. Đánh dấu đã đọc 1 thông báo (cập nhật ngay UI + đồng bộ Firestore `isRead: true` / `readByUserIds`)
+  // 4. Đánh dấu đã đọc 1 thông báo qua Supabase RPC `mark_notification_read`
   const markAsRead = useCallback(
     async (id: string) => {
       const uid = currentUserId?.trim();
@@ -763,9 +780,8 @@ export function useVinClubNotifications({
         return;
       }
 
-      if (!uid || !auth.currentUser?.uid) return;
+      if (!uid) return;
 
-      // Cập nhật tức thì trên giao diện
       setFirestoreItems((prev) =>
         prev.map((item) =>
           item.id === id
@@ -781,32 +797,18 @@ export function useVinClubNotifications({
         ),
       );
 
-      // Nếu thông báo này cũng có bản ghi đối ứng trong directMessages thì đánh dấu đọc luôn
       if (id.startsWith('ntf-')) {
         onMarkLegacyRead?.(id.slice(4));
       }
 
-      const docRef = doc(db, NOTIFICATIONS_COLLECTION, id);
-      try {
-        if (target.userId === 'all') {
-          await updateDoc(docRef, {
-            readByUserIds: arrayUnion(uid),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(docRef, {
-            isRead: true,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `${NOTIFICATIONS_COLLECTION}/${id}`);
+      if (typeof target.dbNumericId === 'number' && Number.isFinite(target.dbNumericId)) {
+        await markSupabaseNotificationRead(target.dbNumericId).catch(() => false);
       }
     },
     [currentUserId, notifications, onMarkLegacyRead],
   );
 
-  // 5. Đánh dấu tất cả đã đọc bằng batch write
+  // 5. Đánh dấu tất cả đã đọc qua Supabase RPC `mark_notification_read`
   const markAllAsRead = useCallback(async () => {
     const uid = currentUserId?.trim();
     const unread = notifications.filter((item) => !isNotificationReadForUser(item, uid || 'guest'));
@@ -816,8 +818,8 @@ export function useVinClubNotifications({
       onMarkAllLegacyRead?.();
     }
 
-    const firestoreUnread = unread.filter((item) => item.source === 'firestore');
-    if (firestoreUnread.length === 0 || !uid || !auth.currentUser?.uid) return;
+    const remoteUnread = unread.filter((item) => item.source === 'firestore');
+    if (remoteUnread.length === 0 || !uid) return;
 
     setFirestoreItems((prev) =>
       prev.map((item) => ({
@@ -830,30 +832,11 @@ export function useVinClubNotifications({
       })),
     );
 
-    try {
-      const BATCH_LIMIT = 450;
-      for (let i = 0; i < firestoreUnread.length; i += BATCH_LIMIT) {
-        const chunk = firestoreUnread.slice(i, i + BATCH_LIMIT);
-        const batch = writeBatch(db);
-        chunk.forEach((item) => {
-          const docRef = doc(db, NOTIFICATIONS_COLLECTION, item.id);
-          if (item.userId === 'all') {
-            batch.update(docRef, {
-              readByUserIds: arrayUnion(uid),
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            batch.update(docRef, {
-              isRead: true,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        });
-        await batch.commit();
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `${NOTIFICATIONS_COLLECTION}/batch`);
-    }
+    await Promise.all(
+      remoteUnread
+        .filter((item) => typeof item.dbNumericId === 'number' && Number.isFinite(item.dbNumericId))
+        .map((item) => markSupabaseNotificationRead(item.dbNumericId as number).catch(() => false)),
+    );
   }, [currentUserId, notifications, onMarkAllLegacyRead]);
 
   return {

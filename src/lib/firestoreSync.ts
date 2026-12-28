@@ -1,30 +1,108 @@
-import {
-  arrayUnion,
-  collection,
-  deleteDoc,
-  deleteField,
-  doc,
-  documentId,
-  getDoc,
-  getDocFromServer,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  startAfter,
-  updateDoc,
-  where,
-  writeBatch,
-  type DocumentData,
-  type Query,
-  type QueryDocumentSnapshot,
-  type Timestamp,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { OperationType, handleFirestoreError } from '../firebase';
+import { getSupabaseClient } from './supabase';
+import { getSupabaseCurrentUser, isSupabaseAdminUser } from './supabaseAuth';
+
+// Zero-Firebase compatibility layer: preserves pure mappers/sanitizers & function signatures
+// while guaranteeing zero runtime calls to Firebase/Firestore SDK.
+type DocumentData = Record<string, unknown>;
+interface DocRefLike {
+  readonly path: string;
+  readonly id: string;
+}
+interface QueryConstraintLike {
+  readonly kind: string;
+}
+type Query<T = DocumentData> = {
+  readonly path: string;
+  readonly _type?: T;
+};
+interface QueryDocumentSnapshot<T = DocumentData> {
+  readonly id: string;
+  exists: () => boolean;
+  data: () => T;
+}
+interface DocSnapshotLike<T = DocumentData> {
+  readonly id: string;
+  exists: () => boolean;
+  data: () => T | undefined;
+}
+interface Timestamp {
+  toMillis: () => number;
+}
+const db = null;
+const makeRef = (segments: unknown[]): DocRefLike => {
+  const path = segments
+    .slice(1)
+    .map((s) => String(s ?? ''))
+    .filter(Boolean)
+    .join('/');
+  const parts = path.split('/').filter(Boolean);
+  return { path, id: parts[parts.length - 1] ?? '' };
+};
+const collection = (...args: unknown[]): Query<DocumentData> => ({
+  path: makeRef(args).path,
+});
+const doc = (...args: unknown[]): DocRefLike => makeRef(args);
+const query = (colRef: Query<DocumentData>, ..._constraints: QueryConstraintLike[]): Query<DocumentData> => colRef;
+const orderBy = (..._args: unknown[]): QueryConstraintLike => ({ kind: 'orderBy' });
+const limit = (..._args: unknown[]): QueryConstraintLike => ({ kind: 'limit' });
+const startAfter = (..._args: unknown[]): QueryConstraintLike => ({ kind: 'startAfter' });
+const where = (..._args: unknown[]): QueryConstraintLike => ({ kind: 'where' });
+const documentId = (): string => '__name__';
+const serverTimestamp = (): string => new Date().toISOString();
+const deleteField = (): symbol => Symbol('deleteField');
+const arrayUnion = (...values: unknown[]): unknown[] => values;
+const emptyDocSnap = (ref: DocRefLike): DocSnapshotLike<DocumentData> => ({
+  id: ref.id,
+  exists: () => false,
+  data: () => undefined,
+});
+const getDoc = async (ref: DocRefLike): Promise<DocSnapshotLike<DocumentData>> => emptyDocSnap(ref);
+const getDocFromServer = async (ref: DocRefLike): Promise<DocSnapshotLike<DocumentData>> => emptyDocSnap(ref);
+const getDocs = async (_q: Query<DocumentData>): Promise<{ empty: boolean; docs: QueryDocumentSnapshot<DocumentData>[] }> => ({
+  empty: true,
+  docs: [],
+});
+const setDoc = async (_ref: DocRefLike, _data: Record<string, unknown>, _opts?: unknown): Promise<void> => undefined;
+const updateDoc = async (_ref: DocRefLike, _data: Record<string, unknown>): Promise<void> => undefined;
+const deleteDoc = async (_ref: DocRefLike): Promise<void> => undefined;
+const writeBatch = (_db: unknown) => ({
+  set: (_ref: DocRefLike, _data: Record<string, unknown>, _opts?: unknown) => undefined,
+  update: (_ref: DocRefLike, _data: Record<string, unknown>) => undefined,
+  delete: (_ref: DocRefLike) => undefined,
+  commit: async (): Promise<void> => undefined,
+});
 import { dispatchServerWebPush } from './pwaPush';
-import { deleteUserViaServer } from './serverOpsApi';
+import {
+  approveKycViaServer,
+  approvePointRequestViaServer,
+  deleteUserViaServer,
+  rejectKycViaServer,
+  rejectPointRequestViaServer,
+  settleContractViaServer,
+  updateUserTierViaServer,
+} from './serverOpsApi';
+import {
+  appendSignedContractIdsSelf,
+  createInvestmentContractAtomic,
+  redeemGiftAtomic,
+  updateMyPresence,
+  withdrawRequestAtomic,
+} from './supabaseData';
+
+async function resolveSupabaseUserId(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  rawUid: string,
+): Promise<number | null> {
+  const safeUid = rawUid.replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 128);
+  if (!safeUid) return null;
+  const { data } = await client
+    .from('users')
+    .select('id')
+    .or(`uid.eq.${safeUid},legacy_firebase_uid.eq.${safeUid}`)
+    .maybeSingle();
+  return typeof data?.id === 'number' ? data.id : null;
+}
 import { gifts as defaultGifts, vouchers as defaultVouchers } from '../data/account';
 import {
   formatMinInvestmentText,
@@ -510,10 +588,10 @@ export async function ensureFirebaseUserProfile(params: {
   }
 }
 
-export async function checkIsAdminDoc(uid: string): Promise<boolean> {
+export async function checkIsAdminDoc(_uid: string): Promise<boolean> {
   try {
-    const snap = await getDoc(doc(db, 'admins', uid));
-    return snap.exists();
+    const user = await getSupabaseCurrentUser();
+    return isSupabaseAdminUser(user);
   } catch {
     return false;
   }
@@ -592,19 +670,15 @@ export async function syncUserProfileFields(
 
 /** Action E: Lightweight quota-safe real-time online presence heartbeat (avoids touching other profile fields) */
 export async function syncUserPresence(
-  uid: string,
+  _uid: string,
   isOnline: boolean,
-  lastActiveAt: number = Date.now(),
+  _lastActiveAt: number = Date.now(),
 ): Promise<void> {
-  if (!uid) return;
+  if (!getSupabaseClient()) return;
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      isOnline: Boolean(isOnline),
-      lastActiveAt: Math.max(0, Math.round(lastActiveAt)),
-      updatedAt: serverTimestamp(),
-    });
+    await updateMyPresence(Boolean(isOnline));
   } catch {
-    // Presence updates are best-effort; never interrupt user UX or spam error boundaries
+    // Presence updates are best-effort; never block UX
   }
 }
 
@@ -616,30 +690,24 @@ export async function adminUpdateKycDoc(
     kycRejectReason: string | null;
   },
 ): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      kycStatus: patch.kycStatus,
-      kycApprovedAt: patch.kycApprovedAt === null ? null : Math.round(patch.kycApprovedAt),
-      kycRejectReason:
-        patch.kycRejectReason === null ? null : clampStr(patch.kycRejectReason, 300),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  if (!getSupabaseClient()) return;
+  if (patch.kycStatus === 'verified') {
+    await approveKycViaServer(uid);
+  } else {
+    await rejectKycViaServer(uid, patch.kycRejectReason ?? undefined);
   }
 }
 
 export async function adminSetUserDailyInterestDoc(uid: string, enabled: boolean): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      dailyInterestEnabled: Boolean(enabled),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const client = getSupabaseClient();
+  if (!client) return;
+  const userId = await resolveSupabaseUserId(client, uid);
+  if (userId === null) return;
+  const { error } = await client
+    .from('users')
+    .update({ daily_interest_enabled: Boolean(enabled) })
+    .eq('id', userId);
+  if (error) handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
 }
 
 export async function adminUpdateUserTierDoc(
@@ -647,16 +715,8 @@ export async function adminUpdateUserTierDoc(
   tier: CardTier,
   tierLockedByAdmin: boolean,
 ): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      tier,
-      tierLockedByAdmin: Boolean(tierLockedByAdmin),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  if (!getSupabaseClient()) return;
+  await updateUserTierViaServer(uid, tierLockedByAdmin ? tier : 'auto');
 }
 
 export async function adminSetUserAccountLockDoc(
@@ -664,48 +724,55 @@ export async function adminSetUserAccountLockDoc(
   locked: boolean,
   reason: string | null,
 ): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      accountLocked: Boolean(locked),
-      accountLockReason: locked ? clampStr(reason ?? '', 300) || null : null,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const client = getSupabaseClient();
+  if (!client) return;
+  const userId = await resolveSupabaseUserId(client, uid);
+  if (userId === null) return;
+  const { error } = await client
+    .from('users')
+    .update({
+      account_locked: Boolean(locked),
+      account_lock_reason: locked ? clampStr(reason ?? '', 300) || null : null,
+    })
+    .eq('id', userId);
+  if (error) handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
 }
 
 export async function adminClearUserCskhChatDoc(
   uid: string,
   clearedBeforeMs: number,
 ): Promise<void> {
-  const path = `users/${uid}`;
+  const client = getSupabaseClient();
+  if (!client) return;
+  const userId = await resolveSupabaseUserId(client, uid);
+  if (userId === null) return;
   const safeCutoff =
     typeof clearedBeforeMs === 'number' && Number.isFinite(clearedBeforeMs) && clearedBeforeMs > 0
       ? Math.min(9_999_999_999_999, Math.floor(clearedBeforeMs))
       : Date.now();
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      cskhClearedBeforeMs: safeCutoff,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const { error } = await client
+    .from('users')
+    .update({ cskh_cleared_before_ms: safeCutoff })
+    .eq('id', userId);
+  if (error) handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
 }
 
 export async function getLatestUserCskhTimestamp(uid: string): Promise<number> {
+  const client = getSupabaseClient();
+  if (!client) return 0;
   try {
-    const snap = await getDocs(
-      query(collection(db, 'users', uid, 'cskhMessages'), orderBy('createdAt', 'desc'), limit(1)),
-    );
-    if (snap.empty) return 0;
-    const data = snap.docs[0].data() as Record<string, unknown>;
-    const clientTs =
-      typeof data.timestamp === 'number' && Number.isFinite(data.timestamp) ? data.timestamp : 0;
-    const serverTs = data.createdAt ? timestampToMillis(data.createdAt) : 0;
-    return Math.max(0, Math.floor(Math.max(clientTs, serverTs)));
+    const userId = await resolveSupabaseUserId(client, uid);
+    if (userId === null) return 0;
+    const { data, error } = await client
+      .from('cskh_messages')
+      .select('sent_at')
+      .eq('user_id', userId)
+      .order('sent_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error || !data?.sent_at) return 0;
+    const ms = Date.parse(String(data.sent_at));
+    return Number.isFinite(ms) ? Math.max(0, Math.floor(ms)) : 0;
   } catch (error) {
     console.warn(`[cskh] Không đọc được mốc tin nhắn mới nhất của ${uid}:`, error);
     return 0;
@@ -717,16 +784,18 @@ export async function adminSetUserWithdrawLockDoc(
   locked: boolean,
   reason: string | null,
 ): Promise<void> {
-  const path = `users/${uid}`;
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      withdrawLocked: Boolean(locked),
-      withdrawLockReason: locked ? clampStr(reason ?? '', 300) || null : null,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const client = getSupabaseClient();
+  if (!client) return;
+  const userId = await resolveSupabaseUserId(client, uid);
+  if (userId === null) return;
+  const { error } = await client
+    .from('users')
+    .update({
+      withdraw_locked: Boolean(locked),
+      withdraw_lock_reason: locked ? clampStr(reason ?? '', 300) || null : null,
+    })
+    .eq('id', userId);
+  if (error) handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
 }
 
 
@@ -785,37 +854,11 @@ export async function syncUserWalletFields(
     signedContractIds: string[];
   }>,
 ): Promise<void> {
-  const path = `users/${uid}`;
-  const payload: Record<string, unknown> = {
-    updatedAt: serverTimestamp(),
-  };
-  if (patch.points !== undefined) {
-    const cleanPoints = Math.max(0, Math.min(1_000_000_000_000, Math.round(patch.points)));
-    payload.points = cleanPoints;
-    payload.availableBalance = cleanPoints;
-    payload.tier = patch.preserveTier ?? getTierForAvailableBalance(cleanPoints);
-  }
-  if (patch.lockedProjectBalance !== undefined) {
-    payload.lockedProjectBalance = Math.max(
-      0,
-      Math.min(1_000_000_000_000, Math.round(patch.lockedProjectBalance)),
-    );
-  }
-  if (patch.totalProfitAccumulated !== undefined) {
-    payload.totalProfitAccumulated = Math.max(
-      0,
-      Math.min(1_000_000_000_000, Math.round(patch.totalProfitAccumulated)),
-    );
-  }
-  if (patch.vouchers !== undefined) payload.vouchers = sanitizeVouchers(patch.vouchers);
-  if (patch.signedContractIds !== undefined) {
-    payload.signedContractIds = sanitizeSignedContractIds(patch.signedContractIds);
-  }
-
-  try {
-    await updateDoc(doc(db, 'users', uid), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  // Direct client writes to balance/profit/tier are strictly forbidden (SSOT = Supabase RPCs).
+  // Only non-monetary signed contract IDs may be synced via append_signed_contract_ids_self RPC.
+  if (!getSupabaseClient()) return;
+  if (patch.signedContractIds !== undefined && patch.signedContractIds.length > 0) {
+    await appendSignedContractIdsSelf(sanitizeSignedContractIds(patch.signedContractIds));
   }
 }
 
@@ -864,7 +907,7 @@ export async function createPointTransactionDoc(uid: string, entry: PointEntry):
 }
 
 export async function redeemGiftAtomicBatch(
-  uid: string,
+  _uid: string,
   params: {
     nextPoints: number;
     preserveTier?: CardTier | null;
@@ -872,49 +915,41 @@ export async function redeemGiftAtomicBatch(
     entry: PointEntry;
   },
 ): Promise<void> {
-  const cleanPoints = Math.max(0, Math.min(1_000_000_000_000, Math.round(params.nextPoints)));
-  const { txId, payload } = buildPointTransactionPayload(uid, params.entry);
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'users', uid), {
-    points: cleanPoints,
-    availableBalance: cleanPoints,
-    tier: params.preserveTier ?? getTierForAvailableBalance(cleanPoints),
-    vouchers: sanitizeVouchers(params.vouchers),
-    updatedAt: serverTimestamp(),
+  if (!getSupabaseClient()) return;
+  const cost = Math.max(
+    1,
+    Math.min(1_000_000_000_000, Math.round(Math.abs(params.entry.vndAmount ?? params.entry.points))),
+  );
+  const newestVoucher =
+    params.vouchers.length > 0 ? (sanitizeVouchers([params.vouchers[0]])[0] ?? null) : null;
+  await redeemGiftAtomic({
+    idempotencyKey: sanitizeId(params.entry.id, 'gift'),
+    title: clampStr(params.entry.title, 160, 'Đổi quà VinClub'),
+    costVnd: cost,
+    voucher: newestVoucher,
+    note: params.entry.note ? clampStr(params.entry.note, 400) : undefined,
   });
-  batch.set(doc(db, 'users', uid, 'transactions', txId), payload);
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/transactions/${txId}`);
-  }
 }
 
 export async function withdrawPointsAtomicBatch(
-  uid: string,
+  _uid: string,
   params: {
     nextPoints: number;
     preserveTier?: CardTier | null;
     entry: PointEntry;
   },
 ): Promise<void> {
-  const cleanPoints = Math.max(0, Math.min(1_000_000_000_000, Math.round(params.nextPoints)));
-  const { txId, payload } = buildPointTransactionPayload(uid, params.entry);
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'users', uid), {
-    points: cleanPoints,
-    availableBalance: cleanPoints,
-    tier: params.preserveTier ?? getTierForAvailableBalance(cleanPoints),
-    updatedAt: serverTimestamp(),
+  if (!getSupabaseClient()) return;
+  const amount = Math.max(
+    1,
+    Math.min(1_000_000_000_000, Math.round(Math.abs(params.entry.vndAmount ?? params.entry.points))),
+  );
+  await withdrawRequestAtomic({
+    idempotencyKey: sanitizeId(params.entry.id, 'wd'),
+    amountVnd: amount,
+    channel: params.entry.channel ? clampStr(params.entry.channel, 120) : 'Chuyển khoản ngân hàng',
+    note: params.entry.note ? clampStr(params.entry.note, 400) : undefined,
   });
-  batch.set(doc(db, 'users', uid, 'transactions', txId), payload);
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${uid}/transactions/${txId}`);
-  }
 }
 
 export async function updatePointTransactionStatusDoc(
@@ -923,77 +958,29 @@ export async function updatePointTransactionStatusDoc(
   status: 'completed' | 'failed',
   note: string,
 ): Promise<void> {
+  if (!getSupabaseClient()) return;
   const cleanTxId = sanitizeId(txId, 'tx');
-  const path = `users/${uid}/transactions/${cleanTxId}`;
-  try {
-    await updateDoc(doc(db, 'users', uid, 'transactions', cleanTxId), {
-      status,
-      note: clampStr(note, 400),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  if (status === 'completed') {
+    await approvePointRequestViaServer(uid, cleanTxId);
+  } else {
+    await rejectPointRequestViaServer(uid, cleanTxId, clampStr(note, 300));
   }
 }
 
-export async function createInvestmentContractDoc(uid: string, inv: InvestmentRecord): Promise<void> {
-  const invId = sanitizeId(inv.id, 'inv');
-  const path = `users/${uid}/investments/${invId}`;
-  const validBrands = new Set(['Vinhomes', 'VinFast', 'Vinpearl', 'Quỹ VinGroup']);
-  const brand = validBrands.has(inv.brand) ? inv.brand : 'Vinhomes';
+export async function createInvestmentContractDoc(_uid: string, inv: InvestmentRecord): Promise<void> {
+  if (!getSupabaseClient()) return;
   const paymentMethod =
-    inv.paymentMethod === 'wallet' || inv.paymentMethod === 'bank' ? inv.paymentMethod : 'vpoint';
-
-  const payload: Record<string, unknown> = {
-    id: invId,
-    userId: uid,
-    contractCode: clampStr(inv.contractCode, 40, `HD-${invId.slice(-6)}`),
-    reconciliationCode: clampStr(inv.reconciliationCode, 40, `DS-${invId.slice(-6)}`),
-    brand,
-    projectId: sanitizeId(inv.projectId, 'proj'),
-    projectName: clampStr(inv.projectName, 200, 'Dự án VinClub'),
-    image: clampStr(inv.image, 320_000),
-    amount: Math.max(1, Math.min(100_000_000_000, Math.round(inv.amount))),
+    inv.paymentMethod === 'vpoint' || inv.paymentMethod === 'bank' ? inv.paymentMethod : 'wallet';
+  await createInvestmentContractAtomic({
+    projectKey: sanitizeId(inv.projectId, 'proj'),
     principal: Math.max(1, Math.min(100_000_000_000, Math.round(inv.amount))),
-    expectedProfit: Math.max(0, Math.min(100_000_000_000, Math.round(inv.expectedProfit))),
-    profit: Math.max(0, Math.min(100_000_000_000, Math.round(inv.expectedProfit))),
-    profitRateStr: clampStr(inv.profitRateStr, 20),
-    durationText: clampStr(inv.durationText, 40),
     paymentMethod,
-    paymentTerms: clampStr(inv.paymentTerms, 300),
-    startDate: clampStr(inv.startDate, 20),
-    maturityDate: clampStr(inv.maturityDate, 20),
-    signedAt: Number.isFinite(inv.signedAt) ? inv.signedAt : Date.now(),
-    status: inv.status === 'completed' ? 'completed' : 'active',
-    reconciliationStatus: inv.reconciliationStatus === 'pending' ? 'pending' : 'reconciled',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  if (
-    typeof inv.durationMinutes === 'number' &&
-    Number.isFinite(inv.durationMinutes) &&
-    inv.durationMinutes >= 1
-  ) {
-    payload.durationMinutes = Math.max(1, Math.min(525_600, Math.round(inv.durationMinutes)));
-  }
-  if (
-    typeof inv.maturityAt === 'number' &&
-    Number.isFinite(inv.maturityAt) &&
-    inv.maturityAt > 0
-  ) {
-    payload.maturityAt = Math.round(inv.maturityAt);
-  }
-
-  try {
-    await setDoc(doc(db, 'users', uid, 'investments', invId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+    note: clampStr(inv.paymentTerms, 300) || undefined,
+  });
 }
 
 export async function createInvestmentAtomicBatch(
-  uid: string,
+  _uid: string,
   params: {
     inv: InvestmentRecord;
     spendEntry?: PointEntry;
@@ -1003,125 +990,27 @@ export async function createInvestmentAtomicBatch(
     signedContractIds: string[];
   },
 ): Promise<void> {
-  const { inv, spendEntry, nextPoints, preserveTier, lockedProjectBalance, signedContractIds } =
-    params;
-  const invId = sanitizeId(inv.id, 'inv');
-  const invPath = `users/${uid}/investments/${invId}`;
-  const validBrands = new Set(['Vinhomes', 'VinFast', 'Vinpearl', 'Quỹ VinGroup']);
-  const brand = validBrands.has(inv.brand) ? inv.brand : 'Vinhomes';
+  // Atomic server-side contract creation via Supabase RPC (no client balance writes).
+  if (!getSupabaseClient()) return;
+  const { inv } = params;
   const paymentMethod =
-    inv.paymentMethod === 'wallet' || inv.paymentMethod === 'bank' ? inv.paymentMethod : 'vpoint';
-
-  const invPayload: Record<string, unknown> = {
-    id: invId,
-    userId: uid,
-    contractCode: clampStr(inv.contractCode, 40, `HD-${invId.slice(-6)}`),
-    reconciliationCode: clampStr(inv.reconciliationCode, 40, `DS-${invId.slice(-6)}`),
-    brand,
-    projectId: sanitizeId(inv.projectId, 'proj'),
-    projectName: clampStr(inv.projectName, 200, 'Dự án VinClub'),
-    image: clampStr(inv.image, 320_000),
-    amount: Math.max(1, Math.min(100_000_000_000, Math.round(inv.amount))),
+    inv.paymentMethod === 'vpoint' || inv.paymentMethod === 'bank' ? inv.paymentMethod : 'wallet';
+  await createInvestmentContractAtomic({
+    projectKey: sanitizeId(inv.projectId, 'proj'),
     principal: Math.max(1, Math.min(100_000_000_000, Math.round(inv.amount))),
-    expectedProfit: Math.max(0, Math.min(100_000_000_000, Math.round(inv.expectedProfit))),
-    profit: Math.max(0, Math.min(100_000_000_000, Math.round(inv.expectedProfit))),
-    profitRateStr: clampStr(inv.profitRateStr, 20),
-    durationText: clampStr(inv.durationText, 40),
     paymentMethod,
-    paymentTerms: clampStr(inv.paymentTerms, 300),
-    startDate: clampStr(inv.startDate, 20),
-    maturityDate: clampStr(inv.maturityDate, 20),
-    signedAt: Number.isFinite(inv.signedAt) ? inv.signedAt : Date.now(),
-    status: inv.status === 'completed' ? 'completed' : 'active',
-    reconciliationStatus: inv.reconciliationStatus === 'pending' ? 'pending' : 'reconciled',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  if (
-    typeof inv.durationMinutes === 'number' &&
-    Number.isFinite(inv.durationMinutes) &&
-    inv.durationMinutes >= 1
-  ) {
-    invPayload.durationMinutes = Math.max(1, Math.min(525_600, Math.round(inv.durationMinutes)));
-  }
-  if (
-    typeof inv.maturityAt === 'number' &&
-    Number.isFinite(inv.maturityAt) &&
-    inv.maturityAt > 0
-  ) {
-    invPayload.maturityAt = Math.round(inv.maturityAt);
-  }
-
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'users', uid, 'investments', invId), invPayload);
-
-  if (spendEntry) {
-    const txId = sanitizeId(spendEntry.id, 'tx');
-    const txPayload: Record<string, unknown> = {
-      id: txId,
-      userId: uid,
-      title: clampStr(spendEntry.title, 160, 'Đầu tư dự án'),
-      date: clampStr(spendEntry.date, 20),
-      time: clampStr(spendEntry.time ?? '00:00', 16),
-      points: Math.max(
-        -1_000_000_000_000,
-        Math.min(1_000_000_000_000, Math.round(spendEntry.points)),
-      ),
-      kind: 'other',
-      status: 'completed',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (typeof spendEntry.vndAmount === 'number' && Number.isFinite(spendEntry.vndAmount)) {
-      txPayload.vndAmount = Math.max(
-        0,
-        Math.min(1_000_000_000_000, Math.round(spendEntry.vndAmount)),
-      );
-    }
-    batch.set(doc(db, 'users', uid, 'transactions', txId), txPayload);
-  }
-
-  const userPatch: Record<string, unknown> = {
-    lockedProjectBalance: Math.max(
-      0,
-      Math.min(1_000_000_000_000, Math.round(lockedProjectBalance)),
-    ),
-    signedContractIds: sanitizeSignedContractIds(signedContractIds),
-    updatedAt: serverTimestamp(),
-  };
-  if (nextPoints !== undefined) {
-    const cleanPoints = Math.max(0, Math.min(1_000_000_000_000, Math.round(nextPoints)));
-    userPatch.points = cleanPoints;
-    userPatch.availableBalance = cleanPoints;
-    userPatch.tier = preserveTier ?? getTierForAvailableBalance(cleanPoints);
-  }
-  batch.update(doc(db, 'users', uid), userPatch);
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, invPath);
-  }
+    note: clampStr(inv.paymentTerms, 300) || undefined,
+  });
 }
 
 export async function settleInvestmentContractDoc(
-  uid: string,
+  _uid: string,
   investmentId: string,
-  settledAt: number,
+  _settledAt: number,
 ): Promise<void> {
+  if (!getSupabaseClient()) return;
   const cleanId = sanitizeId(investmentId, 'inv');
-  const path = `users/${uid}/investments/${cleanId}`;
-  try {
-    await updateDoc(doc(db, 'users', uid, 'investments', cleanId), {
-      status: 'completed',
-      reconciliationStatus: 'reconciled',
-      settledAt: Math.round(settledAt),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await settleContractViaServer(cleanId);
 }
 
 export function sanitizeCskhImages(images?: CskhChatImage[]): CskhChatImage[] {
@@ -1142,46 +1031,39 @@ export function sanitizeCskhImages(images?: CskhChatImage[]): CskhChatImage[] {
 }
 
 export async function createCskhMessageDoc(uid: string, msg: CskhChatMessage): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const msgId = sanitizeId(msg.id, 'cskh');
-  const path = `users/${uid}/cskhMessages/${msgId}`;
   const cleanImages = sanitizeCskhImages(msg.images);
   const text = clampStr(
     msg.text.trim() || (cleanImages.length > 0 ? '[Hình ảnh đính kèm]' : ' '),
     2000,
   );
-  const payload: Record<string, unknown> = {
-    id: msgId,
-    userId: uid,
-    from: msg.from === 'admin' ? 'admin' : 'user',
-    senderName: clampStr(msg.senderName, 120, 'Hội viên'),
-    text,
-    timeLabel: clampStr(msg.timeLabel, 16, '00:00'),
-    timestamp: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
-    createdAt: serverTimestamp(),
-  };
-  if (cleanImages.length > 0) {
-    payload.images = cleanImages;
-  }
-
   try {
-    await setDoc(doc(db, 'users', uid, 'cskhMessages', msgId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    const userId = await resolveSupabaseUserId(client, uid);
+    if (userId === null) return;
+    await client.from('cskh_messages').insert({
+      msg_key: msgId,
+      user_id: userId,
+      sender_role: msg.from === 'admin' ? 'admin' : 'user',
+      sender_name: clampStr(msg.senderName, 120, 'Hội viên'),
+      body: text,
+      attachment_paths: cleanImages.map((img) => img.url).filter(Boolean),
+      time_label: clampStr(msg.timeLabel, 16, '00:00'),
+    });
+  } catch {
+    // Best-effort sync; keep local CSKH UX non-blocking
   }
 }
 
 export async function upsertProjectStatusDoc(projectId: string, isOpen: boolean): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(projectId, 'proj');
-  const path = `projectStatuses/${cleanId}`;
-  try {
-    await setDoc(doc(db, 'projectStatuses', cleanId), {
-      projectId: cleanId,
-      isOpen: Boolean(isOpen),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  const { error } = await client
+    .from('project_statuses')
+    .upsert({ project_key: cleanId, is_open: Boolean(isOpen) }, { onConflict: 'project_key' });
+  if (error) handleFirestoreError(error, OperationType.WRITE, `projectStatuses/${cleanId}`);
 }
 
 export async function createDirectMessageDoc(msg: DirectInboxMessage): Promise<void> {
@@ -2071,19 +1953,14 @@ export async function updateProjectImagesDoc(
 }
 
 export async function deleteProjectDoc(projectId: string): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(projectId, 'proj');
-  const path = `projects/${cleanId}`;
-  try {
-    await markProjectsSeedInitialized();
-    await deleteDoc(doc(db, 'projects', cleanId));
-    try {
-      await deleteDoc(doc(db, 'projectStatuses', cleanId));
-    } catch {
-      // Legacy status doc might not exist
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const { error } = await client
+    .from('investment_projects')
+    .delete()
+    .eq('project_key', cleanId);
+  if (error) handleFirestoreError(error, OperationType.DELETE, `projects/${cleanId}`);
 }
 
 export const CSKH_QUICK_REPLIES_CONFIG_ID = 'cskhQuickReplies';
@@ -2297,7 +2174,30 @@ export async function createRealtimeNotificationDoc(
 
   const path = `notifications/${id}`;
   try {
-    await setDoc(doc(db, 'notifications', id), payload);
+    const client = getSupabaseClient();
+    if (client) {
+      let resolvedUserId: number | null = null;
+      if (cleanUserId !== 'all') {
+        resolvedUserId = await resolveSupabaseUserId(client, cleanUserId);
+      }
+      if (cleanUserId === 'all' || resolvedUserId !== null) {
+        await client.from('notifications').insert({
+          notif_key: id,
+          user_id: resolvedUserId,
+          target_scope: cleanUserId === 'all' ? 'all' : 'user',
+          type: input.type,
+          title,
+          content,
+          amount_text: amount ?? null,
+          balance_text: balance ?? null,
+          account_mask: account ?? null,
+          project_name: projectName ?? null,
+          badge_text: badgeText ?? null,
+          action_url: actionUrl ?? null,
+          is_read: false,
+        });
+      }
+    }
 
     // Đẩy ngay Web Push mã hóa ra màn hình khóa của hội viên (không cần mở app)
     const pushTitle =

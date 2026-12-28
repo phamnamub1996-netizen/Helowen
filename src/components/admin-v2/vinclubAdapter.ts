@@ -1,6 +1,6 @@
 import { getTierForPoints } from '../../data/account';
 import { parseProfitRateNum } from '../../data/projects';
-import { BOOTSTRAP_ADMIN_UID } from '../../firebase';
+import { BOOTSTRAP_ADMIN_UID } from '../../lib/supabaseAuth';
 import { formatVnd } from '../../lib/format';
 import { isUserCurrentlyOnline } from '../../lib/firestoreSync';
 import { isReservedAdminUsername } from '../../lib/passwordAuth';

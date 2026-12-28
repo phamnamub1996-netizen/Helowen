@@ -32,6 +32,42 @@ test('Atomic RPCs enforce FOR UPDATE locks, QR 10-min expiry, and receipt_sha256
   assert.match(rpcSql, /'interest'/i, 'Daily interest settlement must record kind = interest');
   assert.match(rpcSql, /CREATE OR REPLACE FUNCTION public\.verify_ledger_integrity\(\)/i);
   assert.match(rpcSql, /CREATE OR REPLACE FUNCTION public\.admin_delete_user_cascade\(/i);
+
+  const wheelContractSql = readMigration('20260101000006_wheel_and_contract_rpcs.sql');
+  assert.match(wheelContractSql, /CREATE OR REPLACE FUNCTION public\.wheel_buy_spin_atomic\(/i);
+  assert.match(wheelContractSql, /CREATE OR REPLACE FUNCTION public\.wheel_spin_settle_atomic\(/i);
+  assert.match(wheelContractSql, /CREATE OR REPLACE FUNCTION public\.create_investment_contract_atomic\(/i);
+  assert.match(wheelContractSql, /FOR UPDATE/i);
+  assert.match(wheelContractSql, /'wallet'/i);
+
+  const wheelEdge = fs.readFileSync(path.join(ROOT, 'supabase/functions/wheel/index.ts'), 'utf8');
+  assert.match(wheelEdge, /wheel_buy_spin_atomic/);
+  assert.match(wheelEdge, /wheel_spin_settle_atomic/);
+
+  const walletRpcSql = readMigration('20260101000007_wallet_gift_withdraw_rpcs.sql');
+  for (const fnName of [
+    'redeem_gift_atomic',
+    'withdraw_request_atomic',
+    'settle_investment_contract_atomic',
+    'update_presence_self',
+    'append_signed_contract_ids_self',
+  ]) {
+    assert.match(
+      walletRpcSql,
+      new RegExp(`CREATE OR REPLACE FUNCTION public\\.${fnName}\\(`, 'i'),
+      `Missing RPC public.${fnName} in migration 000007`,
+    );
+  }
+  assert.match(walletRpcSql, /FOR UPDATE/i);
+  assert.match(walletRpcSql, /ledger_entries/i);
+  assert.match(
+    walletRpcSql,
+    /GRANT EXECUTE ON FUNCTION public\.settle_investment_contract_atomic\([^)]+\) TO service_role;/i,
+    'settle_investment_contract_atomic must be restricted to service_role',
+  );
+
+  const adminEdge = fs.readFileSync(path.join(ROOT, 'supabase/functions/admin-ops/index.ts'), 'utf8');
+  assert.match(adminEdge, /settle_investment_contract_atomic/);
 });
 
 test('No Supabase cron SQL file embeds hardcoded secrets', () => {

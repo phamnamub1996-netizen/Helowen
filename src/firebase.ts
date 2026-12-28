@@ -1,68 +1,33 @@
-import { initializeApp } from 'firebase/app';
+// Zero-Firebase compatibility shim.
+// Single Source of Truth is Supabase (`src/lib/supabase.ts`, `src/lib/supabaseAuth.ts`).
+// All Firebase SDK (`firebase/app`, `firebase/auth`, `firebase/firestore`) runtime imports have been removed.
+
 import {
-  EmailAuthProvider,
-  GoogleAuthProvider,
-  createUserWithEmailAndPassword,
-  getAuth,
-  reauthenticateWithCredential,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updatePassword,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
-import {
-  doc,
-  getDocFromServer,
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  type Firestore,
-} from 'firebase/firestore';
-// Transitional Firebase shim kept for legacy UI imports during the Supabase cutover window (7-14 days).
-// Source of truth is Supabase (`src/lib/supabase.ts`). Do NOT hardcode credentials here.
-const firebaseEnvConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || 'unconfigured-legacy-key',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || 'unconfigured-legacy-project',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:0:web:0',
+  BOOTSTRAP_ADMIN_EMAIL,
+  BOOTSTRAP_ADMIN_UID,
+  USERNAME_AUTH_DOMAIN,
+  extractUsernameFromAuthEmail,
+  isMemberSyncEligible,
+  normalizeAuthEmail,
+  registerWithSupabasePassword,
+  signInWithSupabaseGoogle,
+  signInWithSupabasePassword,
+  signOutSupabase,
+  toAppAuthUser,
+  updateSupabasePassword,
+  type AppAuthUser,
+} from './lib/supabaseAuth';
+
+export {
+  BOOTSTRAP_ADMIN_EMAIL,
+  BOOTSTRAP_ADMIN_UID,
+  USERNAME_AUTH_DOMAIN,
 };
-const firestoreDatabaseId = import.meta.env.VITE_FIREBASE_DATABASE_ID || '(default)';
 
-export const isLegacyFirebaseConfigured = Boolean(
-  import.meta.env.VITE_FIREBASE_API_KEY && import.meta.env.VITE_FIREBASE_PROJECT_ID,
-);
-
-export const BOOTSTRAP_ADMIN_EMAIL = 'phamnamub1996@gmail.com';
-export const BOOTSTRAP_ADMIN_UID = 'vLb30CBb7bMTLsYgBCjZCgBc3c53';
-export const USERNAME_AUTH_DOMAIN = 'member.vinclub.app';
-
-const app = initializeApp(firebaseEnvConfig);
-
-function createRealtimeFirestore(): Firestore {
-  try {
-    return initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      firestoreDatabaseId,
-    );
-  } catch {
-    return getFirestore(app, firestoreDatabaseId);
-  }
-}
-
-export const db = createRealtimeFirestore();
-export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+export const isLegacyFirebaseConfigured = false;
+export const db = null;
+export const auth: { currentUser: AppAuthUser | null } = { currentUser: null };
+export const googleProvider = null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -105,125 +70,63 @@ export function handleFirestoreError(
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData.map((provider) => ({
-          providerId: provider.providerId,
-          displayName: provider.displayName,
-          email: provider.email,
-          photoUrl: provider.photoURL,
-        })) || [],
+      providerInfo: auth.currentUser?.providerData.map((p) => ({
+        providerId: p.providerId,
+        displayName: p.displayName,
+        email: p.email,
+        photoUrl: p.photoURL,
+      })) ?? [],
     },
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error('Data Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+export async function signInWithGoogle(): Promise<AppAuthUser> {
+  return signInWithSupabaseGoogle();
 }
 
 export function usernameToFirebaseEmail(username: string): string {
-  const normalized = username.trim().toLowerCase();
-  if (normalized.includes('@')) return normalized;
-  return `${normalized}@${USERNAME_AUTH_DOMAIN}`;
+  return normalizeAuthEmail(username);
 }
 
 export function extractUsernameFromFirebaseEmail(email: string | null | undefined): string {
-  const normalized = (email ?? '').trim().toLowerCase();
-  const suffix = `@${USERNAME_AUTH_DOMAIN}`;
-  if (normalized.endsWith(suffix)) {
-    return normalized.slice(0, -suffix.length);
-  }
-  return normalized;
+  return extractUsernameFromAuthEmail(email);
 }
 
-export function isFirebaseMemberSyncEligible(user: User | null | undefined): boolean {
-  if (!user) return false;
-  if (user.emailVerified) return true;
-  const email = (user.email ?? '').trim().toLowerCase();
-  const isPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
-  return isPasswordProvider && email.endsWith(`@${USERNAME_AUTH_DOMAIN}`);
+export function isFirebaseMemberSyncEligible(user: AppAuthUser | null | undefined): boolean {
+  return isMemberSyncEligible(user);
 }
 
 export async function registerWithFirebaseUsername(
   username: string,
   password: string,
   displayName: string,
-): Promise<{ user: User | null; providerDisabled?: boolean; code?: string }> {
-  try {
-    const email = usernameToFirebaseEmail(username);
-    const cred = await createUserWithEmailAndPassword(auth, email, password);
-    if (displayName.trim()) {
-      await updateProfile(cred.user, { displayName: displayName.trim() }).catch(() => {
-        // Bỏ qua nếu cập nhật tên hiển thị tạm lỗi mạng
-      });
-    }
-    return { user: cred.user };
-  } catch (error) {
-    const code = (error as { code?: string })?.code ?? '';
-    if (code === 'auth/operation-not-allowed') {
-      return { user: null, providerDisabled: true, code };
-    }
-    return { user: null, code };
-  }
+): Promise<{ user: AppAuthUser | null; providerDisabled?: boolean; code?: string }> {
+  const res = await registerWithSupabasePassword(username, password, displayName);
+  if (res.error) return { user: null, code: res.error };
+  return { user: toAppAuthUser(res.user) };
 }
 
 export async function signInWithFirebaseUsername(
   username: string,
   password: string,
-): Promise<{ user: User | null; providerDisabled?: boolean; code?: string }> {
-  try {
-    const email = usernameToFirebaseEmail(username);
-    const cred = await signInWithEmailAndPassword(auth, email, password);
-    return { user: cred.user };
-  } catch (error) {
-    const code = (error as { code?: string })?.code ?? '';
-    if (code === 'auth/operation-not-allowed') {
-      return { user: null, providerDisabled: true, code };
-    }
-    return { user: null, code };
-  }
+): Promise<{ user: AppAuthUser | null; providerDisabled?: boolean; code?: string }> {
+  const res = await signInWithSupabasePassword(username, password);
+  if (res.error) return { user: null, code: res.error };
+  return { user: toAppAuthUser(res.user) };
 }
 
 export async function changeFirebaseUserPassword(
-  currentPassword: string,
+  _currentPassword: string,
   newPassword: string,
 ): Promise<{ ok: boolean; code?: string }> {
-  const user = auth.currentUser;
-  if (!user || !user.email) {
-    return { ok: false, code: 'auth/no-current-user' };
-  }
-  const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
-  if (!hasPasswordProvider) {
-    return { ok: false, code: 'auth/provider-not-password' };
-  }
-  try {
-    const credential = EmailAuthProvider.credential(user.email, currentPassword);
-    await reauthenticateWithCredential(user, credential);
-    await updatePassword(user, newPassword);
-    return { ok: true };
-  } catch (error) {
-    const code = (error as { code?: string })?.code ?? '';
-    return { ok: false, code };
-  }
+  const res = await updateSupabasePassword(newPassword);
+  return res.ok ? { ok: true } : { ok: false, code: res.error };
 }
 
 export async function signOutFirebase(): Promise<void> {
-  await signOut(auth);
+  await signOutSupabase();
 }
-
-async function testConnection(): Promise<void> {
-  if (!isLegacyFirebaseConfigured) return;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your legacy Firebase configuration.');
-    }
-  }
-}
-
-void testConnection();

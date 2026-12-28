@@ -12,14 +12,16 @@ Tài liệu này mô tả kiến trúc sau khi chuyển đổi toàn bộ backen
 │   ├── services/                # Nghiệp vụ thuần (computeDailyInterest, hợp đồng, lịch sử)
 │   ├── lib/
 │   │   ├── supabase.ts          # Singleton Supabase client (chỉ dùng VITE_SUPABASE_ANON_KEY)
+│   │   ├── supabaseAuth.ts      # Đăng nhập/đăng ký Supabase Auth & kiểm tra app_metadata.role
+│   │   ├── supabaseData.ts      # RPC QR 10 phút, hợp đồng atomic, Storage signed URL, CSKH
 │   │   ├── serverOpsApi.ts      # Gọi Edge Functions /wheel/* và /admin-ops/*
 │   │   ├── cloudSearchApi.ts    # Gọi Edge Function /search (+ /history, /sync)
 │   │   └── pwaPush.ts           # Gọi Edge Function /push/* + Web Push Service Worker
 │   ├── firebase.ts              # Shim chuyển tiếp đọc env tùy chọn (không chứa secret, không crash)
-│   └── db/                      # Schema Drizzle tham chiếu
+│   └── db/                      # Schema Drizzle tham chiếu (đồng bộ migration 000001–000006)
 ├── supabase/                    # Nguồn sự thật duy nhất (SSOT)
 │   ├── config.toml              # Cấu hình local stack & verify_jwt cho 6 Edge Functions
-│   ├── migrations/              # 5 SQL migrations đánh số thứ tự (000001 -> 000005)
+│   ├── migrations/              # 6 SQL migrations đánh số thứ tự (000001 -> 000006)
 │   ├── seed.sql                 # 11 dự án đầu tư + 21 mục tìm kiếm (idempotent)
 │   └── functions/               # 6 Deno Edge Functions
 │       ├── deno.json
@@ -28,8 +30,8 @@ Tài liệu này mô tả kiến trúc sau khi chuyển đổi toàn bộ backen
 │       ├── search/              # GET /search, GET/POST/DELETE /history, POST /sync (admin)
 │       ├── daily-interest/      # POST /daily-interest (CRON_SECRET / Admin, 08:00–10:00 GMT+7)
 │       ├── admin-ops/           # Xóa user Auth+DB cascade, duyệt giao dịch, KYC, hạng thẻ
-│       ├── wheel/               # Vòng quay may mắn server-authoritative
-│       └── push/                # Lưu/xóa Web Push subscription & trả VAPID public key
+│       ├── wheel/               # Vòng quay may mắn atomic qua RPC wheel_*_atomic
+│       └── push/                # Lưu/xóa subscription, trả VAPID public key, gửi /send & /test
 ├── legacy/firebase-node/        # Cô lập code cũ phục vụ rollback 7–14 ngày (KHÔNG chạy song song)
 │   ├── server.mjs
 │   ├── firestore.rules
@@ -65,7 +67,7 @@ Tài liệu này mô tả kiến trúc sau khi chuyển đổi toàn bộ backen
 ## 3. Chống gian lận & toàn vẹn sổ cái
 
 - **Sổ cái bất biến (Append-only Ledger)**: `ledger_entries` và `admin_audit_logs` gắn trigger `prevent_immutable_mutation()` chặn mọi thao tác `UPDATE`/`DELETE`.
-- **Chống race condition & double-spend**: Mọi RPC biến động tiền (`submit_deposit_with_qr`, `transition_transaction_status`, `settle_daily_interest_user`) đều dùng `SELECT ... FOR UPDATE` và transaction nguyên tử.
+- **Chống race condition & double-spend**: Mọi RPC biến động tiền (`submit_deposit_with_qr`, `transition_transaction_status`, `settle_daily_interest_user`, `wheel_buy_spin_atomic`, `wheel_spin_settle_atomic`, `create_investment_contract_atomic`) đều dùng `SELECT ... FOR UPDATE` và transaction nguyên tử.
 - **Đối soát biên lai**: Vòng đời trạng thái `pending -> reviewing -> verified | rejected`, kèm mã băm duy nhất `receipt_sha256` và lưu trữ ảnh trong bucket riêng tư `receipts` (5MB, chỉ image MIME).
 - **Hàm kiểm toán**: Chạy `SELECT * FROM public.verify_ledger_integrity();` định kỳ để đối chiếu tổng `ledger_entries` với `users.available_balance`.
 - **Quyền Admin**: Chỉ đọc `auth.jwt() -> 'app_metadata' ->> 'role' = 'admin'` (không tin `user_metadata`).

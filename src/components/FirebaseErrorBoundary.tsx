@@ -1,6 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
-import { signOutFirebase } from '../firebase';
+import { signOutSupabase } from '../lib/supabaseAuth';
 
 interface Props {
   children: ReactNode;
@@ -63,9 +63,9 @@ export default class FirebaseErrorBoundary extends Component<Props, State> {
 
   handleSignOutAndReset = async () => {
     try {
-      await signOutFirebase();
+      await signOutSupabase();
     } catch {
-      // Tiếp tục đặt lại phiên cục bộ nếu đăng xuất Firebase gặp lỗi mạng
+      // Tiếp tục đặt lại phiên cục bộ nếu đăng xuất gặp lỗi mạng
     }
     this.setState({ hasError: false, message: '' });
   };
