@@ -91,7 +91,7 @@ jobs:
           [ -n "$VAPID_SUBJECT" ] && SECRET_ARGS+=("VAPID_SUBJECT=$VAPID_SUBJECT")
           if [ "${#SECRET_ARGS[@]}" -gt 0 ]; then
             echo "Syncing ${#SECRET_ARGS[@]} Edge Function secret(s) to Supabase..."
-            supabase secrets set --project-ref "$SUPABASE_PROJECT_REF" "${SECRET_ARGS[@]}"
+            supabase secrets set --remote="$SUPABASE_PROJECT_REF" --yes "${SECRET_ARGS[@]}"
           else
             echo "No optional runtime secrets provided in GitHub Secrets; keeping existing Supabase Secrets."
           fi
@@ -107,10 +107,10 @@ jobs:
             echo "Deploying Edge Function: ${fn}"
             case "$fn" in
               health|daily-interest|push)
-                supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
+                supabase functions deploy "$fn" --remote="$SUPABASE_PROJECT_REF" --no-verify-jwt --yes
                 ;;
               *)
-                supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF"
+                supabase functions deploy "$fn" --remote="$SUPABASE_PROJECT_REF" --yes
                 ;;
             esac
           }
