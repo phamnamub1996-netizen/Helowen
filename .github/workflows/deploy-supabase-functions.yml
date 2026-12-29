@@ -96,6 +96,12 @@ jobs:
             echo "No optional runtime secrets provided in GitHub Secrets; keeping existing Supabase Secrets."
           fi
 
+      - name: Push Supabase Auth & project config
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: supabase config push --remote="$SUPABASE_PROJECT_REF" --yes
+
       - name: Deploy Edge Functions
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}

@@ -1,9 +1,66 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+function normalizeBasePath(raw) {
+  const trimmed = (raw || '/').trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLead.endsWith('/') ? withLead : `${withLead}/`;
+}
+
+const resolvedBase = normalizeBasePath(process.env.VITE_BASE_PATH);
+
+function subpathPublicAssetsPlugin(base) {
+  if (base === '/') return null;
+  const rewriteRootPaths = (text) =>
+    text
+      .replace(/(['"(])\/(assets|icons|crystal-heart)\//g, `$1${base}$2/`)
+      .replace(/(['"(])\/(sw\.js|manifest\.webmanifest)(['")?])/g, `$1${base}$2$3`);
+
+  return {
+    name: 'vinclub-subpath-public-assets',
+    transformIndexHtml(html) {
+      return rewriteRootPaths(html);
+    },
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type === 'chunk' && typeof output.code === 'string') {
+          output.code = rewriteRootPaths(output.code);
+        } else if (
+          output.type === 'asset' &&
+          typeof output.source === 'string' &&
+          output.fileName.endsWith('.css')
+        ) {
+          output.source = rewriteRootPaths(output.source);
+        }
+      }
+    },
+    writeBundle(options) {
+      const outDir = options.dir || path.resolve(process.cwd(), 'dist');
+      const indexFile = path.join(outDir, 'index.html');
+      const notFoundFile = path.join(outDir, '404.html');
+      if (fs.existsSync(indexFile)) {
+        fs.copyFileSync(indexFile, notFoundFile);
+      }
+      const manifestFile = path.join(outDir, 'manifest.webmanifest');
+      if (fs.existsSync(manifestFile)) {
+        const raw = fs.readFileSync(manifestFile, 'utf8');
+        const updated = raw
+          .replace(/"start_url"\s*:\s*"\/"/g, `"start_url": "${base}"`)
+          .replace(/"scope"\s*:\s*"\/"/g, `"scope": "${base}"`)
+          .replace(/"\/(icons|assets)\//g, `"${base}$1/`);
+        fs.writeFileSync(manifestFile, updated, 'utf8');
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  base: resolvedBase,
+  plugins: [react(), tailwindcss(), subpathPublicAssetsPlugin(resolvedBase)].filter(Boolean),
   build: {
     assetsInlineLimit: 4096,
     rollupOptions: {

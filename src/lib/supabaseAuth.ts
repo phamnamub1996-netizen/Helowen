@@ -37,9 +37,15 @@ export interface AuthCallbackResult {
   error?: string;
 }
 
+function getAppBasePath(): string {
+  const raw = typeof import.meta.env?.BASE_URL === 'string' ? import.meta.env.BASE_URL.trim() : '/';
+  if (!raw || raw === '/') return '';
+  return `/${raw.replace(/^\/+|\/+$/g, '')}`;
+}
+
 function getAppOrigin(): string | undefined {
   if (typeof window === 'undefined') return undefined;
-  return window.location.origin;
+  return `${window.location.origin}${getAppBasePath()}`;
 }
 
 function mapSupabaseAuthErrorVi(rawMessage: string): string {
@@ -298,7 +304,12 @@ export async function handleSupabaseAuthCallback(): Promise<AuthCallbackResult> 
   }
 
   const url = new URL(window.location.href);
-  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const basePath = getAppBasePath();
+  const rawPathname = url.pathname.replace(/\/+$/, '') || '/';
+  const pathname =
+    basePath && rawPathname.startsWith(basePath)
+      ? rawPathname.slice(basePath.length) || '/'
+      : rawPathname;
   const code = url.searchParams.get('code');
   const errorDesc =
     url.searchParams.get('error_description') || url.searchParams.get('error');
@@ -315,8 +326,10 @@ export async function handleSupabaseAuthCallback(): Promise<AuthCallbackResult> 
     return { handled: false, ok: true };
   }
 
+  const toPublicPath = (p: string) => `${basePath}${p === '/' ? '/' : p}`;
+
   if (errorDesc) {
-    window.history.replaceState({}, '', '/');
+    window.history.replaceState({}, '', toPublicPath('/'));
     return {
       handled: true,
       ok: false,
@@ -339,7 +352,7 @@ export async function handleSupabaseAuthCallback(): Promise<AuthCallbackResult> 
     if (!existing.data.session) {
       const { error } = await client.auth.exchangeCodeForSession(code);
       if (error) {
-        window.history.replaceState({}, '', '/');
+        window.history.replaceState({}, '', toPublicPath('/'));
         return {
           handled: true,
           ok: false,
@@ -355,7 +368,7 @@ export async function handleSupabaseAuthCallback(): Promise<AuthCallbackResult> 
 
   const targetPath = isRecovery ? AUTH_RESET_PASSWORD_PATH : nextPath;
   if (pathname === AUTH_CALLBACK_PATH || code) {
-    window.history.replaceState({}, '', targetPath);
+    window.history.replaceState({}, '', toPublicPath(targetPath));
   }
 
   return {
