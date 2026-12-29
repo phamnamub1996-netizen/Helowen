@@ -1,37 +1,99 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
-const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
-
-export const isSupabaseConfigured = (): boolean =>
-  Boolean(supabaseUrl && supabaseAnonKey && /^https?:\/\//i.test(supabaseUrl));
-
 let cachedClient: SupabaseClient | null = null;
 
+function readViteEnv(key: 'VITE_SUPABASE_URL' | 'VITE_SUPABASE_PUBLISHABLE_KEY'): string {
+  const value = import.meta.env?.[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function getSupabaseUrl(): string {
+  return readViteEnv('VITE_SUPABASE_URL');
+}
+
+export function getSupabasePublishableKey(): string {
+  return readViteEnv('VITE_SUPABASE_PUBLISHABLE_KEY');
+}
+
+export const isSupabaseConfigured = (): boolean =>
+  Boolean(getSupabaseUrl() && getSupabasePublishableKey());
+
 /**
- * Trả về singleton Supabase client cho frontend (chỉ dùng anon/publishable key).
- * Tuyệt đối không đưa SUPABASE_SERVICE_ROLE_KEY vào biến môi trường VITE_.
- * Trả về `null` nếu môi trường chưa cấu hình biến Supabase để tránh crash UI khi chạy thử.
+ * Singleton Supabase client cho Vite SPA.
+ * Chỉ đọc VITE_SUPABASE_URL và VITE_SUPABASE_PUBLISHABLE_KEY (không bao giờ dùng SERVICE_ROLE_KEY trên frontend).
  */
 export function getSupabaseClient(): SupabaseClient | null {
-  if (!isSupabaseConfigured()) return null;
-  if (!cachedClient) {
-    cachedClient = createClient(supabaseUrl, supabaseAnonKey, {
-      auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: true,
-      },
-    });
-  }
+  if (cachedClient) return cachedClient;
+  const url = getSupabaseUrl();
+  const publishableKey = getSupabasePublishableKey();
+  if (!url || !publishableKey) return null;
+
+  cachedClient = createClient(url, publishableKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+      flowType: 'pkce',
+    },
+  });
   return cachedClient;
 }
 
 export const supabase: SupabaseClient | null = getSupabaseClient();
 
+/**
+ * Xác thực & tự làm mới phiên đăng nhập hiện tại qua getClaims() (fallback getUser()).
+ */
+export async function verifyAndRefreshSession(
+  client: SupabaseClient,
+): Promise<{
+  authenticated: boolean;
+  userId: string | null;
+  role: string | null;
+}> {
+  const authApi = client.auth as unknown as {
+    getClaims?: () => Promise<{
+      data?: { claims?: Record<string, unknown> } | null;
+      error?: unknown;
+    }>;
+  };
+
+  if (typeof authApi.getClaims === 'function') {
+    try {
+      const { data, error } = await authApi.getClaims();
+      if (!error && data?.claims && typeof data.claims.sub === 'string') {
+        const appMeta = (data.claims.app_metadata ?? {}) as Record<string, unknown>;
+        return {
+          authenticated: true,
+          userId: data.claims.sub,
+          role: typeof appMeta.role === 'string' ? appMeta.role : null,
+        };
+      }
+    } catch {
+      // Fallback sang getUser() nếu môi trường chưa hỗ trợ JWKS getClaims()
+    }
+  }
+
+  try {
+    const { data, error } = await client.auth.getUser();
+    if (error || !data.user) {
+      return { authenticated: false, userId: null, role: null };
+    }
+    const appMeta = (data.user.app_metadata ?? {}) as Record<string, unknown>;
+    return {
+      authenticated: true,
+      userId: data.user.id,
+      role: typeof appMeta.role === 'string' ? appMeta.role : null,
+    };
+  } catch {
+    return { authenticated: false, userId: null, role: null };
+  }
+}
+
 export function getSupabaseFunctionsUrl(): string | null {
-  if (!isSupabaseConfigured()) return null;
-  return `${supabaseUrl.replace(/\/+$/, '')}/functions/v1`;
+  const url = getSupabaseUrl();
+  if (!url || !getSupabasePublishableKey()) return null;
+  return `${url.replace(/\/+$/, '')}/functions/v1`;
 }
 
 export async function getSupabaseAccessToken(): Promise<string | null> {
@@ -56,9 +118,10 @@ export async function getSupabaseAuthHeaders(
     }
     return null;
   }
+  const publishableKey = getSupabasePublishableKey();
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
-    ...(supabaseAnonKey ? { apikey: supabaseAnonKey } : {}),
+    ...(publishableKey ? { apikey: publishableKey } : {}),
   };
 }

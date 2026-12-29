@@ -1,32 +1,43 @@
-node_modules
-dist
-dist-ssr
+# Dependencies
+node_modules/
+
+# Build & TypeScript cache
+dist/
+dist-ssr/
 *.tsbuildinfo
 
-# Thư mục nội bộ & dữ liệu runtime
+# Environment & local secrets
+.env
+.env.local
+.env.*
+!.env.example
+*.local
+
+# Platform / hosting caches
+.vercel/
+.wrangler/
+.netlify/
+.vite/
+coverage/
+
+# Internal workspace & runtime data
 .aistudio/
 .data/
 
-# Supabase CLI local & file tạm
+# Supabase CLI local state & temp files
 supabase/.temp/
 supabase/.branches/
 supabase/functions/.env
 supabase/functions/.env.*
 
-# File xem thử, tạo lại từ bản build
+# Preview artifacts
 vinclub-preview.html
 tiers-preview.png
 
-# Cấu hình bí mật riêng của máy
-.env
-.env.*
-!.env.example
-*.local
-
-# File tạm, cache & log
-.vite/
-coverage/
+# Logs & OS files
 *.log
 npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
 .DS_Store
 Thumbs.db

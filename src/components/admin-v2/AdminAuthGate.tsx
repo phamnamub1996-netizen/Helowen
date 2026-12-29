@@ -28,11 +28,18 @@ export function AdminAuthGate({ account, onClose, onNotify }: AdminAuthGateProps
   const handleConnectAdminGoogle = async () => {
     setConnectingAdminGoogle(true);
     try {
-      await account.signInWithGoogle();
+      const res = (await account.signInWithGoogle('/admin')) as { redirecting?: boolean } | undefined;
+      if (res?.redirecting) {
+        onNotify('Đang chuyển hướng sang Google để xác thực Quản trị viên...');
+        return;
+      }
       onNotify('Đã kết nối tài khoản Google Quản trị viên');
-    } catch {
-      onNotify('Chưa hoàn tất đăng nhập Google Admin. Vui lòng thử lại.');
-    } finally {
+    } catch (err) {
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Chưa hoàn tất đăng nhập Google Admin. Vui lòng thử lại.',
+      );
       setConnectingAdminGoogle(false);
     }
   };
@@ -41,10 +48,17 @@ export function AdminAuthGate({ account, onClose, onNotify }: AdminAuthGateProps
     setConnectingAdminGoogle(true);
     try {
       await account.signOutFirebase();
-      await account.signInWithGoogle();
-    } catch {
-      onNotify('Chưa hoàn tất chuyển tài khoản Google Admin.');
-    } finally {
+      const res = (await account.signInWithGoogle('/admin')) as { redirecting?: boolean } | undefined;
+      if (res?.redirecting) {
+        onNotify('Đang chuyển hướng sang Google để đổi tài khoản...');
+        return;
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Chưa hoàn tất chuyển tài khoản Google Admin.',
+      );
       setConnectingAdminGoogle(false);
     }
   };

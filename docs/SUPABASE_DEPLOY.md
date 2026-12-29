@@ -25,6 +25,10 @@ Tất cả 17 bảng đều đã bật `ENABLE ROW LEVEL SECURITY` trong `supaba
 | `public.admin_audit_logs` | Chỉ Admin / `service_role` | Chỉ `service_role`/RPC (trigger chặn `UPDATE`/`DELETE`) | Nhật ký kiểm toán bất biến. |
 | `public.project_statuses` | Công khai | Chỉ Admin / `service_role` | Trạng thái mở/đóng vốn từng dự án. |
 | `public.push_subscriptions` | Chủ sở hữu hoặc Admin | Chủ sở hữu `INSERT`/`DELETE` (hoặc Edge Function `push`) | Ràng buộc host push hợp lệ. |
+| `public.memberships` | Chủ sở hữu hoặc Admin | Chỉ Admin / `service_role` (hoặc trigger đồng bộ từ `users`) | Thông tin mã thẻ, hạng thẻ và trạng thái hội viên. |
+| `public.privileges` | Công khai (`is_active = TRUE`); Admin xem hết | Chỉ Admin / `service_role` | Danh mục đặc quyền theo 4 hạng thẻ (Member → Diamond). |
+
+*(Các view `public.profiles` và `public.wallet_transactions` dùng `WITH (security_invoker = true)` nên luôn áp dụng nguyên vẹn RLS của bảng gốc `users`, `memberships`, `transactions`.)*
 
 ### Storage private buckets (`20260101000005_storage_buckets_rls.sql`)
 - `receipts` (private, tối đa 5MB, chỉ image MIME) — biên lai nạp tiền.
@@ -39,14 +43,26 @@ Tất cả 17 bảng đều đã bật `ENABLE ROW LEVEL SECURITY` trong `supaba
 - `vinclub-production`: chỉ push migration đã qua PR CI + test thành công trên staging.
 - Chọn Region `Southeast Asia (Singapore)`.
 
-### Bước 2: Đẩy Migrations & Seed
+### Bước 2: Đẩy Migrations & Seed (Supabase CLI, `DATABASE_URL` CLI, hoặc SQL Editor)
+**Cách 1 — Supabase CLI (khuyến nghị production):**
 ```bash
 supabase login
 supabase link --project-ref <PROJECT_REF>
 supabase db push --dry-run   # Kiểm tra trước
 supabase db push
-psql "$SUPABASE_DB_URL" -f supabase/seed.sql
+psql "$DATABASE_URL" -f supabase/seed.sql
 ```
+
+**Cách 2 — Chạy trực tiếp qua `DATABASE_URL` (chỉ đặt trong `.env.local` / CI Secrets, tuyệt đối không đặt tiền tố `VITE_`):**
+*(Khuyên dùng chuỗi **Session Pooler** cổng `5432` dạng `postgresql://postgres.<PROJECT_REF>:<URL_ENCODED_PASSWORD>@aws-1-<REGION>.pooler.supabase.com:5432/postgres` để chạy ổn định trên mạng IPv4; nhớ mã hóa phần trăm nếu mật khẩu có ký tự đặc biệt.)*
+```bash
+npm run db:check             # Kiểm tra kết nối TLS tới Supabase PostgreSQL và trạng thái 19 bảng
+npm run db:migrate:supabase  # Chạy tuần tự 8 file supabase/migrations/*.sql trong transaction
+npm run db:seed:supabase     # (Tùy chọn) Chạy thêm supabase/seed.sql
+```
+
+**Cách 3 — Supabase SQL Editor:**
+*(Nếu muốn triển khai nhanh các bảng cốt lõi `users`/`memberships`/`transactions`/`privileges` trên Dashboard, dán chạy file `supabase/sql/supabase_sql_editor_bootstrap.sql` — hoặc lần lượt 8 file trong `supabase/migrations/` — trong **SQL Editor**.)*
 
 ### Bước 3: Thiết lập Secrets cho Edge Functions
 ```bash
@@ -72,15 +88,30 @@ Kiểm tra nhanh:
 curl -i "https://<PROJECT_REF>.supabase.co/functions/v1/health"
 ```
 
-### Bước 5: Cấu hình Auth & quyền Admin
-1. Bật Email/Password (và OAuth nếu cần) trong **Authentication → Providers**.
-2. Gán quyền Admin qua `raw_app_meta_data` (server-controlled, không dùng `user_metadata`):
+### Bước 5: Cấu hình Auth, Google OAuth & quyền Admin
+1. Trong **Authentication → URL Configuration**:
+   - **Site URL**: `https://your-domain.com`
+   - **Redirect URLs**:
+     - `https://your-domain.com/auth/callback`
+     - `https://your-domain.com/auth/reset-password`
+     - `http://localhost:3000/auth/callback`
+     - `http://localhost:3000/auth/reset-password`
+2. Trong **Authentication → Providers**: bật **Email** và **Google** (Redirect URI trên Google Cloud Console: `https://<PROJECT_REF>.supabase.co/auth/v1/callback`).
+3. Gán quyền Admin qua `raw_app_meta_data` (server-controlled, không dùng `user_metadata`):
 ```sql
 UPDATE auth.users
 SET raw_app_meta_data = COALESCE(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb
 WHERE email = 'admin@your-domain.com';
 ```
-3. Với tài khoản cũ từ Firebase Auth: nhập user vào `auth.users` rồi ánh xạ `public.users.auth_user_id = auth.users.id` và giữ `public.users.legacy_firebase_uid` để đối soát.
+
+### Bước 5b: Deploy Frontend tự động từ GitHub (Vercel / Cloudflare Pages)
+Vì Supabase không host trực tiếp ứng dụng web, kết nối repository GitHub với **Vercel** (đã có `vercel.json`) hoặc **Cloudflare Pages** (đã có `public/_redirects`):
+- Nhánh production: `main`
+- Build command: `npm run build` · Output directory: `dist`
+- Biến môi trường trên Hosting:
+  - `VITE_SUPABASE_URL`
+  - `VITE_SUPABASE_PUBLISHABLE_KEY`
+  - `VITE_GOOGLE_MAPS_API_KEY` (tùy chọn)
 
 ### Bước 6: Lên lịch `pg_cron` cho `daily-interest` (08:00–10:00 GMT+7)
 1. **Xác nhận đã dừng hẳn `server.mjs` cũ** (chỉ giữ bản lưu tại `legacy/firebase-node/`).

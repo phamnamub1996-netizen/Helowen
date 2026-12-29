@@ -3,13 +3,12 @@
 // All Firebase SDK (`firebase/app`, `firebase/auth`, `firebase/firestore`) runtime imports have been removed.
 
 import {
-  BOOTSTRAP_ADMIN_EMAIL,
-  BOOTSTRAP_ADMIN_UID,
   USERNAME_AUTH_DOMAIN,
   extractUsernameFromAuthEmail,
   isMemberSyncEligible,
   normalizeAuthEmail,
   registerWithSupabasePassword,
+  sendSupabasePasswordReset,
   signInWithSupabaseGoogle,
   signInWithSupabasePassword,
   signOutSupabase,
@@ -18,16 +17,10 @@ import {
   type AppAuthUser,
 } from './lib/supabaseAuth';
 
-export {
-  BOOTSTRAP_ADMIN_EMAIL,
-  BOOTSTRAP_ADMIN_UID,
-  USERNAME_AUTH_DOMAIN,
-};
+export { USERNAME_AUTH_DOMAIN };
 
-export const isLegacyFirebaseConfigured = false;
 export const db = null;
 export const auth: { currentUser: AppAuthUser | null } = { currentUser: null };
-export const googleProvider = null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -70,12 +63,13 @@ export function handleFirestoreError(
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData.map((p) => ({
-        providerId: p.providerId,
-        displayName: p.displayName,
-        email: p.email,
-        photoUrl: p.photoURL,
-      })) ?? [],
+      providerInfo:
+        auth.currentUser?.providerData.map((p) => ({
+          providerId: p.providerId,
+          displayName: p.displayName,
+          email: p.email,
+          photoUrl: p.photoURL,
+        })) ?? [],
     },
     operationType,
     path,
@@ -84,8 +78,8 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function signInWithGoogle(): Promise<AppAuthUser> {
-  return signInWithSupabaseGoogle();
+export async function signInWithGoogle(nextPath = '/'): Promise<{ redirecting: true }> {
+  return signInWithSupabaseGoogle(nextPath);
 }
 
 export function usernameToFirebaseEmail(username: string): string {
@@ -104,10 +98,19 @@ export async function registerWithFirebaseUsername(
   username: string,
   password: string,
   displayName: string,
-): Promise<{ user: AppAuthUser | null; providerDisabled?: boolean; code?: string }> {
-  const res = await registerWithSupabasePassword(username, password, displayName);
+  extraMeta?: { phone?: string; referralCode?: string },
+): Promise<{
+  user: AppAuthUser | null;
+  needsEmailConfirmation?: boolean;
+  providerDisabled?: boolean;
+  code?: string;
+}> {
+  const res = await registerWithSupabasePassword(username, password, displayName, extraMeta);
   if (res.error) return { user: null, code: res.error };
-  return { user: toAppAuthUser(res.user) };
+  return {
+    user: toAppAuthUser(res.user),
+    needsEmailConfirmation: res.needsEmailConfirmation,
+  };
 }
 
 export async function signInWithFirebaseUsername(
@@ -117,6 +120,12 @@ export async function signInWithFirebaseUsername(
   const res = await signInWithSupabasePassword(username, password);
   if (res.error) return { user: null, code: res.error };
   return { user: toAppAuthUser(res.user) };
+}
+
+export async function resetFirebaseUserPassword(
+  email: string,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  return sendSupabasePasswordReset(email);
 }
 
 export async function changeFirebaseUserPassword(

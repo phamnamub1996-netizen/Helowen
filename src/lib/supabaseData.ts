@@ -1,4 +1,5 @@
 import { getSupabaseClient } from './supabase';
+import type { CardTier } from '../types';
 
 export type StorageBucketName = 'receipts' | 'kyc-docs' | 'cskh-attachments';
 
@@ -20,6 +21,17 @@ export interface CreateContractAtomicResult {
   reconciliationCode: string;
   balanceAfter: number;
   lockedBalanceAfter: number;
+}
+
+export interface SupabasePrivilegeRecord {
+  id: number;
+  privilege_key: string;
+  tier: CardTier;
+  category: string;
+  title: string;
+  detail: string;
+  sort_order: number;
+  is_active: boolean;
 }
 
 export async function createServerQrSession(params: {
@@ -106,6 +118,62 @@ export async function markSupabaseNotificationRead(notifId: number): Promise<boo
   return !error;
 }
 
+export async function ensureMemberProfileSelf(params: {
+  displayName?: string | null;
+  username?: string | null;
+  phone?: string | null;
+  referralCode?: string | null;
+  avatarUrl?: string | null;
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.rpc('ensure_member_profile_self', {
+    p_display_name: params.displayName ?? null,
+    p_username: params.username ?? null,
+    p_phone: params.phone ?? null,
+    p_referral_code: params.referralCode ?? null,
+    p_avatar_url: params.avatarUrl ?? null,
+  });
+  return !error;
+}
+
+export async function updateMyProfileSelf(patch: {
+  displayName?: string;
+  phone?: string;
+  avatarUrl?: string | null;
+  info?: Record<string, unknown>;
+  infoLocked?: boolean;
+  hasWithdrawPin?: boolean;
+  withdrawPinHash?: string | null;
+  kycStatus?: 'unverified' | 'pending';
+  kycFrontPath?: string | null;
+  kycBackPath?: string | null;
+  cards?: Record<string, unknown>[];
+  signedContractIds?: string[];
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.rpc('update_my_profile_self', {
+    p_patch: patch,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return true;
+}
+
+export async function fetchSupabasePrivileges(): Promise<SupabasePrivilegeRecord[]> {
+  const client = getSupabaseClient();
+  if (!client) return [];
+  const { data, error } = await client
+    .from('privileges')
+    .select('id, privilege_key, tier, category, title, detail, sort_order, is_active')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true });
+  if (error || !Array.isArray(data)) return [];
+  return data as SupabasePrivilegeRecord[];
+}
+
 export async function uploadPrivateAsset(
   bucket: StorageBucketName,
   file: Blob,
@@ -161,12 +229,53 @@ export async function fetchSupabaseMyProfile() {
   const { data, error } = await client
     .from('users')
     .select(
-      'id, uid, auth_user_id, legacy_firebase_uid, email, display_name, member_code, phone, tier, available_balance, locked_project_balance, total_profit_accumulated, kyc_status, account_locked, withdraw_locked, daily_interest_enabled, last_interest_date, vouchers, row_version',
+      [
+        'id',
+        'uid',
+        'auth_user_id',
+        'legacy_firebase_uid',
+        'email',
+        'username',
+        'display_name',
+        'member_code',
+        'phone',
+        'referral_code',
+        'avatar_url',
+        'registered_at',
+        'tier',
+        'tier_locked_by_admin',
+        'available_balance',
+        'locked_project_balance',
+        'total_profit_accumulated',
+        'kyc_status',
+        'kyc_front_path',
+        'kyc_back_path',
+        'kyc_submitted_at',
+        'kyc_approved_at',
+        'kyc_reject_reason',
+        'info',
+        'info_locked',
+        'has_withdraw_pin',
+        'withdraw_pin_hash',
+        'cards',
+        'vouchers',
+        'signed_contract_ids',
+        'account_locked',
+        'account_lock_reason',
+        'withdraw_locked',
+        'withdraw_lock_reason',
+        'daily_interest_enabled',
+        'last_interest_date',
+        'cskh_cleared_before_ms',
+        'is_online',
+        'last_active_at',
+        'row_version',
+      ].join(', '),
     )
-    .eq('auth_user_id', userRes.user.id)
+    .or(`auth_user_id.eq.${userRes.user.id},uid.eq.${userRes.user.id}`)
     .maybeSingle();
   if (error) return null;
-  return data;
+  return data as Record<string, unknown> | null;
 }
 
 export async function fetchSupabaseMyLedger(limitCount = 50) {
@@ -174,7 +283,9 @@ export async function fetchSupabaseMyLedger(limitCount = 50) {
   if (!client) return [];
   const { data, error } = await client
     .from('ledger_entries')
-    .select('id, entry_key, tx_id, direction, amount_vnd, balance_before, balance_after, reason_code, created_at')
+    .select(
+      'id, entry_key, tx_id, direction, amount_vnd, balance_before, balance_after, reason_code, created_at',
+    )
     .order('created_at', { ascending: false })
     .limit(limitCount);
   if (error) return [];
@@ -202,7 +313,7 @@ export async function sendSupabaseCskhMessage(params: {
   const client = getSupabaseClient();
   if (!client) return false;
   const profile = await fetchSupabaseMyProfile();
-  if (!profile) return false;
+  if (!profile || typeof profile.id !== 'number') return false;
   const { error } = await client.from('cskh_messages').insert({
     msg_key: `cskh_${profile.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     user_id: profile.id,
@@ -306,4 +417,3 @@ export async function appendSignedContractIdsSelf(contractIds: string[]): Promis
   });
   return !error;
 }
-

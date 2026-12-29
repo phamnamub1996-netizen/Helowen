@@ -1,9 +1,9 @@
 import type { AuthChangeEvent, Session, User } from '@supabase/supabase-js';
-import { getSupabaseClient } from './supabase';
+import { getSupabaseClient, verifyAndRefreshSession } from './supabase';
 
-export const BOOTSTRAP_ADMIN_EMAIL = 'phamnamub1996@gmail.com';
-export const BOOTSTRAP_ADMIN_UID = 'vLb30CBb7bMTLsYgBCjZCgBc3c53';
 export const USERNAME_AUTH_DOMAIN = 'member.vinclub.app';
+export const AUTH_CALLBACK_PATH = '/auth/callback';
+export const AUTH_RESET_PASSWORD_PATH = '/auth/reset-password';
 
 export interface AppAuthUser {
   uid: string;
@@ -25,7 +25,44 @@ export interface AppAuthUser {
 export interface SupabaseAuthResult {
   user: User | null;
   session: Session | null;
+  needsEmailConfirmation?: boolean;
   error?: string;
+}
+
+export interface AuthCallbackResult {
+  handled: boolean;
+  ok: boolean;
+  isRecovery?: boolean;
+  nextPath?: string;
+  error?: string;
+}
+
+function getAppOrigin(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return window.location.origin;
+}
+
+function mapSupabaseAuthErrorVi(rawMessage: string): string {
+  const msg = rawMessage.toLowerCase();
+  if (msg.includes('invalid login credentials')) {
+    return 'Email/tên tài khoản hoặc mật khẩu không chính xác.';
+  }
+  if (msg.includes('email not confirmed')) {
+    return 'Email chưa được xác nhận. Vui lòng kiểm tra hộp thư để kích hoạt tài khoản.';
+  }
+  if (msg.includes('user already registered') || msg.includes('already been registered')) {
+    return 'Tài khoản hoặc email này đã được đăng ký. Vui lòng đăng nhập.';
+  }
+  if (msg.includes('password should be at least')) {
+    return 'Mật khẩu phải có tối thiểu 6 ký tự.';
+  }
+  if (msg.includes('rate limit') || msg.includes('too many requests')) {
+    return 'Bạn thao tác quá nhanh. Vui lòng đợi một chút rồi thử lại.';
+  }
+  if (msg.includes('provider is not enabled')) {
+    return 'Đăng nhập Google chưa được bật trên Supabase Dashboard (Authentication → Providers → Google).';
+  }
+  return rawMessage;
 }
 
 export function toAppAuthUser(user: User | null | undefined): AppAuthUser | null {
@@ -44,8 +81,15 @@ export function toAppAuthUser(user: User | null | undefined): AppAuthUser | null
         ? meta.display_name
         : typeof meta.full_name === 'string'
           ? meta.full_name
+          : typeof meta.name === 'string'
+            ? meta.name
+            : null,
+    photoURL:
+      typeof meta.avatar_url === 'string'
+        ? meta.avatar_url
+        : typeof meta.picture === 'string'
+          ? meta.picture
           : null,
-    photoURL: typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
     emailVerified: Boolean(user.email_confirmed_at),
     isAnonymous: false,
     tenantId: null,
@@ -91,7 +135,7 @@ export function isMemberSyncEligible(user: AppAuthUser | null | undefined): bool
   if (!user) return false;
   if (user.emailVerified) return true;
   const email = (user.email ?? '').trim().toLowerCase();
-  return email.endsWith(`@${USERNAME_AUTH_DOMAIN}`);
+  return email.endsWith(`@${USERNAME_AUTH_DOMAIN}`) || Boolean(user.uid);
 }
 
 export async function getSupabaseSession(): Promise<Session | null> {
@@ -103,8 +147,26 @@ export async function getSupabaseSession(): Promise<Session | null> {
 }
 
 export async function getSupabaseCurrentUser(): Promise<User | null> {
-  const session = await getSupabaseSession();
-  return session?.user ?? null;
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client.auth.getUser();
+  if (error) return null;
+  return data.user ?? null;
+}
+
+/**
+ * Chủ động làm mới & xác thực phiên Supabase Auth bằng `getClaims()` / `getUser()`.
+ */
+export async function refreshSupabaseBrowserSession(): Promise<{
+  authenticated: boolean;
+  userId: string | null;
+  role: string | null;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { authenticated: false, userId: null, role: null };
+  }
+  return verifyAndRefreshSession(client);
 }
 
 export async function signInWithSupabasePassword(
@@ -116,13 +178,13 @@ export async function signInWithSupabasePassword(
     return {
       user: null,
       session: null,
-      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY.',
+      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY.',
     };
   }
   const email = normalizeAuthEmail(usernameOrEmail);
   const { data, error } = await client.auth.signInWithPassword({ email, password });
   if (error) {
-    return { user: null, session: null, error: error.message };
+    return { user: null, session: null, error: mapSupabaseAuthErrorVi(error.message) };
   }
   return { user: data.user, session: data.session };
 }
@@ -131,45 +193,177 @@ export async function registerWithSupabasePassword(
   usernameOrEmail: string,
   password: string,
   displayName?: string,
+  extraMeta?: { phone?: string; referralCode?: string },
 ): Promise<SupabaseAuthResult> {
   const client = getSupabaseClient();
   if (!client) {
     return {
       user: null,
       session: null,
-      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY.',
+      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY.',
     };
   }
   const email = normalizeAuthEmail(usernameOrEmail);
+  const cleanUsername = extractUsernameFromAuthEmail(email);
+  const origin = getAppOrigin();
   const { data, error } = await client.auth.signUp({
     email,
     password,
-    options: displayName?.trim() ? { data: { display_name: displayName.trim() } } : undefined,
+    options: {
+      emailRedirectTo: origin ? `${origin}${AUTH_CALLBACK_PATH}` : undefined,
+      data: {
+        ...(displayName?.trim() ? { display_name: displayName.trim() } : {}),
+        username: cleanUsername,
+        ...(extraMeta?.phone?.trim() ? { phone: extraMeta.phone.trim() } : {}),
+        ...(extraMeta?.referralCode?.trim() ? { referral_code: extraMeta.referralCode.trim() } : {}),
+      },
+    },
   });
   if (error) {
-    return { user: null, session: null, error: error.message };
+    return { user: null, session: null, error: mapSupabaseAuthErrorVi(error.message) };
   }
-  return { user: data.user, session: data.session };
+  return {
+    user: data.user,
+    session: data.session,
+    needsEmailConfirmation: Boolean(data.user && !data.session),
+  };
 }
 
-export async function signInWithSupabaseGoogle(): Promise<AppAuthUser> {
+export async function sendSupabasePasswordReset(
+  usernameOrEmail: string,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
   const client = getSupabaseClient();
   if (!client) {
-    throw new Error('Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY.');
+    return {
+      ok: false,
+      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY.',
+    };
   }
+  const trimmed = usernameOrEmail.trim().toLowerCase();
+  if (!trimmed || !trimmed.includes('@')) {
+    return {
+      ok: false,
+      error: 'Vui lòng nhập địa chỉ email hợp lệ đã liên kết với tài khoản để nhận liên kết đặt lại mật khẩu.',
+    };
+  }
+  const origin = getAppOrigin();
+  const redirectTo = origin
+    ? `${origin}${AUTH_CALLBACK_PATH}?next=${encodeURIComponent(AUTH_RESET_PASSWORD_PATH)}`
+    : undefined;
+  const { error } = await client.auth.resetPasswordForEmail(trimmed, { redirectTo });
+  if (error) {
+    return { ok: false, error: mapSupabaseAuthErrorVi(error.message) };
+  }
+  return {
+    ok: true,
+    message:
+      'Nếu email tồn tại trong hệ thống, liên kết đặt lại mật khẩu đã được gửi. Vui lòng kiểm tra hộp thư (kể cả mục Spam).',
+  };
+}
+
+export async function signInWithSupabaseGoogle(nextPath = '/'): Promise<{ redirecting: true }> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY.');
+  }
+  const origin = getAppOrigin();
+  const safeNext = nextPath.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+  const redirectTo = origin
+    ? `${origin}${AUTH_CALLBACK_PATH}${safeNext !== '/' ? `?next=${encodeURIComponent(safeNext)}` : ''}`
+    : undefined;
+
   const { error } = await client.auth.signInWithOAuth({
     provider: 'google',
     options: {
-      redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      redirectTo,
+      queryParams: {
+        access_type: 'offline',
+        prompt: 'select_account',
+      },
     },
   });
-  if (error) throw new Error(error.message);
-  const user = await getSupabaseCurrentUser();
-  const adapted = toAppAuthUser(user);
-  if (!adapted) {
-    throw new Error('Đang chuyển hướng đăng nhập Google qua Supabase Auth.');
+  if (error) {
+    throw new Error(mapSupabaseAuthErrorVi(error.message));
   }
-  return adapted;
+  return { redirecting: true };
+}
+
+/**
+ * Xử lý OAuth PKCE callback (`/auth/callback?code=...`) và liên kết khôi phục mật khẩu (`/auth/reset-password`).
+ * Luôn dọn sạch tham số query/hash nhạy cảm khỏi URL sau khi đổi phiên thành công.
+ */
+export async function handleSupabaseAuthCallback(): Promise<AuthCallbackResult> {
+  if (typeof window === 'undefined') {
+    return { handled: false, ok: false };
+  }
+
+  const url = new URL(window.location.href);
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const code = url.searchParams.get('code');
+  const errorDesc =
+    url.searchParams.get('error_description') || url.searchParams.get('error');
+  const nextRaw = url.searchParams.get('next') || '/';
+  const nextPath = nextRaw.startsWith('/') && !nextRaw.startsWith('//') ? nextRaw : '/';
+  const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+  const typeParam = url.searchParams.get('type') || hashParams.get('type');
+  const isRecovery =
+    typeParam === 'recovery' ||
+    pathname === AUTH_RESET_PASSWORD_PATH ||
+    nextPath === AUTH_RESET_PASSWORD_PATH;
+
+  if (pathname !== AUTH_CALLBACK_PATH && !code && !errorDesc && !isRecovery) {
+    return { handled: false, ok: true };
+  }
+
+  if (errorDesc) {
+    window.history.replaceState({}, '', '/');
+    return {
+      handled: true,
+      ok: false,
+      error: mapSupabaseAuthErrorVi(errorDesc),
+    };
+  }
+
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      handled: true,
+      ok: false,
+      error: 'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY.',
+    };
+  }
+
+  if (code) {
+    // getSession() đợi SDK hoàn tất detectSessionInUrl (PKCE auto-exchange) trước để tránh đổi code 2 lần
+    const existing = await client.auth.getSession();
+    if (!existing.data.session) {
+      const { error } = await client.auth.exchangeCodeForSession(code);
+      if (error) {
+        window.history.replaceState({}, '', '/');
+        return {
+          handled: true,
+          ok: false,
+          error: mapSupabaseAuthErrorVi(error.message),
+        };
+      }
+    } else {
+      await verifyAndRefreshSession(client);
+    }
+  } else {
+    await verifyAndRefreshSession(client);
+  }
+
+  const targetPath = isRecovery ? AUTH_RESET_PASSWORD_PATH : nextPath;
+  if (pathname === AUTH_CALLBACK_PATH || code) {
+    window.history.replaceState({}, '', targetPath);
+  }
+
+  return {
+    handled: true,
+    ok: true,
+    isRecovery,
+    nextPath: targetPath,
+  };
 }
 
 export async function updateSupabasePassword(
@@ -180,7 +374,7 @@ export async function updateSupabasePassword(
     return { ok: false, error: 'Chưa cấu hình Supabase.' };
   }
   const { error } = await client.auth.updateUser({ password: newPassword });
-  if (error) return { ok: false, error: error.message };
+  if (error) return { ok: false, error: mapSupabaseAuthErrorVi(error.message) };
   return { ok: true };
 }
 
@@ -202,7 +396,7 @@ export function onSupabaseAuthChange(
 }
 
 export function onAppAuthStateChanged(
-  callback: (user: AppAuthUser | null) => void,
+  callback: (user: AppAuthUser | null, event?: AuthChangeEvent) => void,
 ): () => void {
   const client = getSupabaseClient();
   if (!client) {
@@ -211,15 +405,17 @@ export function onAppAuthStateChanged(
   }
 
   let cancelled = false;
-  void getSupabaseSession().then((session) => {
+  void (async () => {
+    await verifyAndRefreshSession(client);
+    const session = await getSupabaseSession();
     if (!cancelled) {
-      callback(toAppAuthUser(session?.user));
+      callback(toAppAuthUser(session?.user), 'INITIAL_SESSION');
     }
-  });
+  })();
 
-  const unsub = onSupabaseAuthChange((_event, session) => {
+  const unsub = onSupabaseAuthChange((event, session) => {
     if (!cancelled) {
-      callback(toAppAuthUser(session?.user));
+      callback(toAppAuthUser(session?.user), event);
     }
   });
 

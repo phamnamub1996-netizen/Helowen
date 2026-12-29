@@ -1,10 +1,17 @@
 import { useEffect, useState } from 'react';
 import { Check, Lock } from 'lucide-react';
-import { benefits, TIER_LABELS_VI, TIER_ORDER, TIER_THRESHOLDS } from '../../data/account';
+import { benefits as fallbackBenefits, TIER_LABELS_VI, TIER_ORDER, TIER_THRESHOLDS } from '../../data/account';
 import { getTier } from '../../data/tiers.js';
-import type { Member } from '../../types';
+import { fetchSupabasePrivileges } from '../../lib/supabaseData';
+import type { CardTier, Member } from '../../types';
 import TierCardArt from '../TierCardArt';
 import SubPage, { Segmented } from './SubPage';
+
+interface PrivilegeItem {
+  from: CardTier;
+  title: string;
+  detail: string;
+}
 
 const rank = (tier: Member['tier']) => TIER_ORDER.indexOf(tier);
 const options = TIER_ORDER.map((value) => ({ value, label: getTier(value).label }));
@@ -15,13 +22,46 @@ const formatRange = (tier: Member['tier']) => {
   return `${min.toLocaleString('vi-VN')} – dưới ${max.toLocaleString('vi-VN')} đ`;
 };
 
+function parseTier(raw: unknown): CardTier | null {
+  if (raw === 'member' || raw === 'gold' || raw === 'platinum' || raw === 'diamond') {
+    return raw;
+  }
+  return null;
+}
+
 export default function PrivilegesPage({ member, onBack }: { member: Member; onBack: () => void }) {
   const [selected, setSelected] = useState(member.tier);
+  const [remoteBenefits, setRemoteBenefits] = useState<PrivilegeItem[] | null>(null);
+
   useEffect(() => {
     setSelected(member.tier);
   }, [member.tier]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchSupabasePrivileges().then((rows) => {
+      if (cancelled || rows.length === 0) return;
+      const mapped: PrivilegeItem[] = rows
+        .map((row) => {
+          const from = parseTier(row.tier);
+          const title = typeof row.title === 'string' ? row.title.trim() : '';
+          const detail = typeof row.detail === 'string' ? row.detail.trim() : '';
+          if (!from || !title) return null;
+          return { from, title, detail };
+        })
+        .filter((item): item is PrivilegeItem => item !== null);
+      if (mapped.length > 0) {
+        setRemoteBenefits(mapped);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const unlocked = rank(selected) <= rank(member.tier);
-  const list = benefits.filter((benefit) => benefit.from === selected);
+  const activeBenefits = remoteBenefits ?? fallbackBenefits;
+  const list = activeBenefits.filter((benefit) => benefit.from === selected);
   const status =
     selected === member.tier
       ? 'Hạng hiện tại của bạn'

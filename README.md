@@ -1,69 +1,97 @@
-# VinClub (Helowen) — Supabase Single Source of Truth
+# VinClub — Ứng dụng Hội viên & Hệ sinh thái Đặc quyền (React + Vite + Supabase)
 
-Ứng dụng mobile-first VinClub (React 19 + TypeScript + Tailwind CSS + Vite) đã được tái cấu trúc để đặt **Supabase** (PostgreSQL + Auth + RLS + Storage + Edge Functions + `pg_cron`) làm nguồn sự thật duy nhất (Single Source of Truth), sẵn sàng lưu trữ trên **GitHub** và triển khai production. Phần `server.mjs` + Firestore cũ được cô lập vào `legacy/firebase-node/` để giữ đường rollback an toàn trong giai đoạn đối soát 7–14 ngày.
+Ứng dụng hội viên VinClub (React 19 + TypeScript + Tailwind CSS + Vite SPA) kết nối trực tiếp với **Supabase** (`@supabase/supabase-js`) cho Xác thực (Email/Mật khẩu, Quên mật khẩu, Google OAuth PKCE), cơ sở dữ liệu PostgreSQL + Row Level Security (RLS), Realtime, Storage và Edge Functions.
 
-## Cấu trúc thư mục
+## Cấu trúc chính
 
-- `src/` — Mã nguồn frontend (React + TS) kết nối Supabase qua `src/lib/supabase.ts`, `src/lib/supabaseAuth.ts`, `src/lib/supabaseData.ts`, `src/lib/serverOpsApi.ts`, `src/lib/cloudSearchApi.ts`, `src/lib/pwaPush.ts`.
-- `supabase/` — Cấu trúc chuẩn Supabase CLI:
-  - `config.toml` — Cấu hình local stack & từng Edge Function (`verify_jwt`).
-  - `migrations/` — 6 SQL migrations đánh số thứ tự (`000001`–`000006`): schema đầy đủ 17 bảng, RLS, ledger bất biến, RPC giao dịch nguyên tử (`FOR UPDATE`, bao gồm vòng quay may mắn & hợp đồng đầu tư), và Storage private buckets.
-  - `seed.sql` — Dữ liệu khởi tạo idempotent (11 dự án đầu tư + 21 mục tìm kiếm).
-  - `functions/` — 6 Edge Functions Deno (`health`, `search`, `daily-interest`, `admin-ops`, `wheel`, `push`) kèm `deno.json`.
-- `legacy/firebase-node/` — Lưu trữ riêng `server.mjs`, `firestore.rules`, `src/server/`, `src/middleware/`, `src/lib/firebase-admin.ts` (không còn chạy song song trên nhánh chính).
-- `docs/` — Tài liệu [kiến trúc](docs/ARCHITECTURE.md) và [hướng dẫn deploy Supabase](docs/SUPABASE_DEPLOY.md).
-- `tests/` — Kiểm thử cấu trúc Supabase, RLS, ranh giới secret và bất biến sổ cái (`supabase-structure.test.ts`, `ledger-rules.test.ts`).
-- `.github/workflows/` — CI/CD GitHub Actions (`build-check.yml`, `supabase-ci.yml`, `deploy-cloud-run.yml`).
+- `src/lib/supabase.ts` — Singleton client Supabase cho Vite SPA, chỉ đọc `VITE_SUPABASE_URL` và `VITE_SUPABASE_PUBLISHABLE_KEY`, kèm `verifyAndRefreshSession()` (`getClaims()` / `getUser()`).
+- `src/lib/supabaseAuth.ts` & `src/lib/supabaseData.ts` — Đăng nhập, đăng ký, quên/đặt lại mật khẩu, Google OAuth callback (`/auth/callback`), đồng bộ hồ sơ hội viên, giao dịch ví và đặc quyền hạng thẻ.
+- `supabase/migrations/` — 8 SQL migrations đánh số thứ tự (`000001`–`000008`), bao gồm 19 bảng có bật RLS, trigger tự tạo hồ sơ khi đăng ký, views `profiles` & `wallet_transactions`, bảng `memberships` & `privileges`, sổ cái bất biến và RPC nguyên tử.
+- `supabase/sql/supabase_sql_editor_bootstrap.sql` — Script SQL rút gọn có thể dán chạy trực tiếp trên **Supabase SQL Editor**.
+- `supabase/functions/` — 6 Edge Functions Deno (`health`, `search`, `daily-interest`, `admin-ops`, `wheel`, `push`).
+- `vercel.json` & `public/_redirects` — Cấu hình auto-deploy SPA cho Vercel và Cloudflare Pages.
 
-## 1. Cài đặt & kiểm tra local
+## 1. Cài đặt & chạy local
 
 ```bash
-cp .env.example .env
 npm install
-npm run dev        # Phát triển frontend bằng Vite trên cổng 3000
+cp .env.example .env.local
+```
+
+Mở `.env.local` (file này đã nằm trong `.gitignore`, **không bao giờ commit lên GitHub**) và điền thông tin project Supabase của bạn:
+
+```env
+# Frontend (Vite SPA — chỉ dùng 2 biến public)
+VITE_SUPABASE_URL=https://<PROJECT_REF>.supabase.co
+VITE_SUPABASE_PUBLISHABLE_KEY=<YOUR_SUPABASE_PUBLISHABLE_KEY>
+
+# Phía máy chủ / Migration CLI (KHÔNG đặt tiền tố VITE_, không lộ ra bundle frontend)
+# Session Pooler (tương thích IPv4; URL-encode mật khẩu nếu có ký tự đặc biệt)
+DATABASE_URL=postgresql://postgres.<PROJECT_REF>:<URL_ENCODED_DB_PASSWORD>@aws-1-<REGION>.pooler.supabase.com:5432/postgres
+```
+
+Chạy ứng dụng & kiểm tra build:
+
+```bash
+npm run dev        # Mở ứng dụng tại http://localhost:3000
 npm run typecheck  # Kiểm tra kiểu TypeScript
-npm run test       # Chạy kiểm thử cấu trúc, RLS & quy tắc ledger
+npm test           # Kiểm tra cấu trúc Supabase, RLS và sổ cái
 npm run build      # Đóng gói production vào dist/
 ```
 
-## 2. Chạy local với Supabase CLI
+## 2. Tạo bảng SQL & RLS trên Supabase PostgreSQL
 
-```bash
-# Yêu cầu Docker Desktop & Supabase CLI
-supabase start               # Khởi động Postgres, Auth, Storage, Studio (http://127.0.0.1:54323)
-supabase db reset            # Chạy lại 6 migrations + seed.sql từ đầu
-supabase functions serve     # Chạy thử 6 Edge Functions ở local
-```
-
-## 3. Push migrations & deploy Edge Functions
-
+### Cách A (Khuyến nghị — Supabase CLI, đầy đủ 8 migrations + Edge Functions)
 ```bash
 supabase login
-supabase link --project-ref <YOUR_PROJECT_REF>
+supabase link --project-ref <PROJECT_REF>
+supabase db push --dry-run
 supabase db push
-
-# Đặt secrets phía server (không bao giờ hardcode trong code)
-supabase secrets set ALLOWED_ORIGINS="https://your-domain.com"
-supabase secrets set CRON_SECRET="<chuoi-bi-mat-32-ky-tu-tro-len>"
-supabase secrets set VAPID_PUBLIC_KEY="<vapid-public-key>"
-supabase secrets set VAPID_PRIVATE_KEY="<vapid-private-key>"
-supabase secrets set VAPID_SUBJECT="mailto:admin@your-domain.com"
-
-# Deploy toàn bộ 6 Edge Functions
-supabase functions deploy health
-supabase functions deploy search
-supabase functions deploy daily-interest
-supabase functions deploy admin-ops
-supabase functions deploy wheel
-supabase functions deploy push
 ```
 
-Chi tiết rà soát **Row Level Security (RLS)**, Storage buckets, lịch `pg_cron` (khung giờ ngẫu nhiên **08:00–10:00 GMT+7**), đối soát sổ cái `verify_ledger_integrity()` và kế hoạch rollback 7–14 ngày xem tại [docs/SUPABASE_DEPLOY.md](docs/SUPABASE_DEPLOY.md).
+### Cách B (Trực tiếp qua `DATABASE_URL` bằng Node CLI — tự bật TLS cho `*.supabase.co`)
+Sau khi đặt `DATABASE_URL` trong `.env.local` (hoặc biến môi trường shell):
+```bash
+npm run db:check             # Kiểm tra kết nối PostgreSQL & danh sách 19 bảng public
+npm run db:migrate:supabase  # Chạy tuần tự 8 file supabase/migrations/*.sql trong transaction
+npm run db:seed:supabase     # (Tùy chọn) Chạy kèm supabase/seed.sql sau migration
+```
+*(Nếu môi trường yêu cầu xác thực CA riêng của Supabase, tải chứng chỉ root CA từ Dashboard và truyền qua `PGSSLROOTCERT`.)*
 
-## 4. Kết nối GitHub & CI/CD
+### Cách C (Nhanh — Supabase SQL Editor)
+Mở **Supabase Dashboard → SQL Editor → New query**, dán nội dung file `supabase/sql/supabase_sql_editor_bootstrap.sql` (hoặc chạy lần lượt `supabase/migrations/20260101000001..000008_*.sql`) rồi nhấn **Run**.
 
-1. Push mã nguồn lên GitHub nhánh `main` (`.gitignore` đã chặn `node_modules`, `.env*`, `supabase/.temp/`, `dist/`).
-2. Vào **GitHub → Settings → Secrets and variables → Actions**, cấu hình:
-   - `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_GOOGLE_MAPS_API_KEY`
-   - (Tùy chọn) `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` để bật `supabase db push --dry-run` trên PR.
-3. Workflow `.github/workflows/supabase-ci.yml` tự động chạy `typecheck`, `npm test`, lint `legacy/firebase-node/firestore.rules`, `deno check` cho cả 6 Edge Functions và kiểm tra thứ tự SQL migrations.
+## 3. Cấu hình Auth & Google OAuth trên Supabase Dashboard
+
+Vào **Authentication → URL Configuration**:
+- **Site URL**: `https://<ten-mien-cua-ban>` (local: `http://localhost:3000`)
+- **Redirect URLs**: thêm đầy đủ:
+  - `http://localhost:3000/auth/callback`
+  - `http://localhost:3000/auth/reset-password`
+  - `https://<ten-mien-cua-ban>/auth/callback`
+  - `https://<ten-mien-cua-ban>/auth/reset-password`
+
+Để bật **Tiếp tục với Google**:
+1. Tạo OAuth 2.0 Client ID trên Google Cloud Console với Authorized Redirect URI: `https://<PROJECT_REF>.supabase.co/auth/v1/callback`.
+2. Vào **Supabase Dashboard → Authentication → Providers → Google**, bật provider và dán Client ID + Client Secret.
+
+## 4. Đẩy mã nguồn lên GitHub
+
+```bash
+git init
+git add .
+git status   # Đảm bảo .env.local không xuất hiện trong danh sách staged
+git commit -m "chore: integrate Supabase SSR, auth flows, and SQL schema"
+git branch -M main
+git remote add origin https://github.com/<tai-khoan>/<ten-repo>.git
+git push -u origin main
+```
+
+## 5. Deploy Frontend tự động khi push nhánh `main`
+
+Supabase quản lý Database, Auth, Storage và Edge Functions; giao diện web được host riêng qua **Vercel** hoặc **Cloudflare Pages** (tự động build mỗi khi push lên `main`):
+
+- **Vercel**: Import repo từ GitHub → Framework `Vite` → Build command `npm run build`, Output `dist` (đã có sẵn `vercel.json`) → thêm Environment Variables `VITE_SUPABASE_URL` và `VITE_SUPABASE_PUBLISHABLE_KEY` → Deploy.
+- **Cloudflare Pages**: Connect GitHub repo → Build command `npm run build`, Build output `dist` (đã có sẵn `public/_redirects`) → thêm 2 biến môi trường trên → Deploy.
+
+Xem hướng dẫn đầy đủ về RLS, Edge Functions, phân quyền Admin và `pg_cron` tại [docs/SUPABASE_DEPLOY.md](docs/SUPABASE_DEPLOY.md).

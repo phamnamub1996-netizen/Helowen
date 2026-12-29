@@ -797,11 +797,17 @@ export default function App() {
           </div>
         )}
         <div className="relative h-full w-full overflow-hidden">
-        {!account.isAuthenticated ? (
+        {(!account.isAuthenticated || account.isPasswordRecovery) ? (
           <AuthPortal
             onLogin={account.loginWithCredentials}
             onRegister={account.registerWithCredentials}
-            onGoogleSignIn={account.signInWithGoogle}
+            onGoogleSignIn={() => account.signInWithGoogle('/')}
+            onResetPassword={account.resetPasswordWithEmail}
+            isPasswordRecovery={account.isPasswordRecovery}
+            onCompletePasswordRecovery={account.completePasswordRecovery}
+            onDismissPasswordRecovery={account.dismissPasswordRecovery}
+            authCallbackError={account.authCallbackError}
+            onClearAuthCallbackError={account.clearAuthCallbackError}
             referralConfig={account.referralConfig}
             onOpenSupport={openChat}
             onAuthSuccess={(message, meta) => {

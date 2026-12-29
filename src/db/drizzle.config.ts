@@ -1,8 +1,31 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import fs from 'node:fs';
 import { defineConfig } from 'drizzle-kit';
 
+dotenv.config({ path: '.env.local' });
+dotenv.config();
+
+function ensureSupabaseSslUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const isSupabase = host.endsWith('.supabase.co') || host.endsWith('.supabase.com');
+    if (isSupabase && !parsed.searchParams.has('sslmode')) {
+      parsed.searchParams.set('sslmode', 'require');
+      return parsed.toString();
+    }
+  } catch {
+    // Giữ nguyên URI gốc nếu dùng cú pháp đặc thù
+  }
+  return rawUrl;
+}
+
 function resolveDrizzleCredentials() {
+  const databaseUrl = (process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '').trim();
+  if (databaseUrl) {
+    return { url: ensureSupabaseSslUrl(databaseUrl) };
+  }
+
   const rawHost = (process.env.SQL_HOST || '').trim();
   const instanceConn = (
     process.env.INSTANCE_CONNECTION_NAME ||
@@ -25,8 +48,11 @@ function resolveDrizzleCredentials() {
   if (resolvedHost && user && database) {
     const isUnixSocket = resolvedHost.startsWith('/');
     const envSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
+    const isSupabase =
+      resolvedHost.toLowerCase().endsWith('.supabase.co') ||
+      resolvedHost.toLowerCase().endsWith('.supabase.com');
     const ssl =
-      !isUnixSocket && (envSsl === 'true' || envSsl === 'require')
+      !isUnixSocket && (envSsl === 'true' || envSsl === 'require' || isSupabase)
         ? { rejectUnauthorized: process.env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false' }
         : false;
     return {
@@ -39,13 +65,8 @@ function resolveDrizzleCredentials() {
     };
   }
 
-  const databaseUrl = (process.env.DATABASE_URL || '').trim();
-  if (databaseUrl) {
-    return { url: databaseUrl };
-  }
-
   throw new Error(
-    'Missing Cloud SQL credentials for Drizzle Kit: set SQL_HOST + SQL_DB_NAME + SQL_ADMIN_USER/SQL_USER + password, or DATABASE_URL.',
+    'Missing PostgreSQL credentials for Drizzle Kit: set DATABASE_URL (in .env.local or server env) or discrete SQL_HOST/SQL_DB_NAME/SQL_USER credentials.',
   );
 }
 

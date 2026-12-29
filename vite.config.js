@@ -10,14 +10,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
-          if (id.includes('/@firebase/firestore') || id.includes('/firebase/firestore')) {
-            return 'vendor-firebase-firestore';
-          }
-          if (id.includes('/@firebase/auth') || id.includes('/firebase/auth')) {
-            return 'vendor-firebase-auth';
-          }
-          if (id.includes('/firebase/') || id.includes('/@firebase/')) {
-            return 'vendor-firebase-core';
+          if (id.includes('/@supabase/')) {
+            return 'vendor-supabase';
           }
           if (id.includes('/@vis.gl/react-google-maps/')) {
             return 'vendor-maps';
@@ -47,6 +41,7 @@ export default defineConfig({
   },
   optimizeDeps: {
     entries: ['index.html'],
+    include: ['@supabase/supabase-js'],
     exclude: [
       'firebase-admin',
       'firebase-admin/app',
@@ -70,9 +65,7 @@ export default defineConfig({
     watch: {
       ignored: [
         '**/src/db/**',
-        '**/src/server/**',
-        '**/src/middleware/**',
-        '**/src/lib/firebase-admin.ts',
+        '**/legacy/**',
       ],
     },
   },

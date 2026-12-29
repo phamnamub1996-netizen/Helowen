@@ -1,6 +1,5 @@
 import { getTierForPoints } from '../../data/account';
 import { parseProfitRateNum } from '../../data/projects';
-import { BOOTSTRAP_ADMIN_UID } from '../../lib/supabaseAuth';
 import { formatVnd } from '../../lib/format';
 import { isUserCurrentlyOnline } from '../../lib/firestoreSync';
 import { isReservedAdminUsername } from '../../lib/passwordAuth';
@@ -221,7 +220,6 @@ export const SEED_DEMO_USER_IDS = new Set(['u-nam', 'u-linh', 'u-hung', 'u-anh']
 export function isSystemOrSeedUser(user: AdminUserRecord): boolean {
   return (
     SEED_DEMO_USER_IDS.has(user.id) ||
-    user.id === BOOTSTRAP_ADMIN_UID ||
     isReservedAdminUsername(user.username || '')
   );
 }

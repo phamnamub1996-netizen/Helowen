@@ -1,8 +1,11 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import fs from 'node:fs';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import * as schema from './schema.ts';
+
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 
 export type SqlConfigMode = 'unix-socket' | 'tcp' | 'database-url' | 'unconfigured';
 export type SqlUnavailableCode = 'DB_UNCONFIGURED' | 'DB_UNAVAILABLE' | 'DB_SCHEMA_NOT_READY';
@@ -65,11 +68,16 @@ function resolveInstanceSocketHost(): string {
   return `/cloudsql/${instanceConn}`;
 }
 
+function isSupabasePostgresHost(host?: string): boolean {
+  const clean = (host || '').trim().toLowerCase();
+  return clean.endsWith('.supabase.co') || clean.endsWith('.supabase.com');
+}
+
 function resolveSslConfig(opts: {
   isUnixSocket: boolean;
   host?: string;
   sslModeParam?: string | null;
-}): boolean | { rejectUnauthorized: boolean } {
+}): boolean | { rejectUnauthorized: boolean; ca?: string } {
   if (opts.isUnixSocket) return false;
 
   const envSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
@@ -83,6 +91,15 @@ function resolveSslConfig(opts: {
     (process.env.SQL_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase() !== 'false' &&
     envSsl !== 'no-verify';
 
+  const caInline = (process.env.SQL_SSL_CA || '').trim();
+  const caFile = (process.env.PGSSLROOTCERT || '').trim();
+  let ca: string | undefined;
+  if (caInline) {
+    ca = caInline.replace(/\\n/g, '\n');
+  } else if (caFile && fs.existsSync(caFile)) {
+    ca = fs.readFileSync(caFile, 'utf8');
+  }
+
   if (
     envSsl === 'true' ||
     envSsl === '1' ||
@@ -90,9 +107,10 @@ function resolveSslConfig(opts: {
     envSsl === 'no-verify' ||
     sslMode === 'require' ||
     sslMode === 'verify-ca' ||
-    sslMode === 'verify-full'
+    sslMode === 'verify-full' ||
+    isSupabasePostgresHost(opts.host)
   ) {
-    return { rejectUnauthorized };
+    return ca ? { rejectUnauthorized, ca } : { rejectUnauthorized };
   }
 
   return false;
@@ -132,8 +150,8 @@ function resolvePgPoolSpec(): ResolvedPoolSpec {
     };
   }
 
-  // 2. Hỗ trợ DATABASE_URL (PostgreSQL URI cho triển khai ngoài / Cloud Run / Proxy TCP)
-  const databaseUrl = (process.env.DATABASE_URL || '').trim();
+  // 2. Hỗ trợ DATABASE_URL / SUPABASE_DB_URL (PostgreSQL URI cho Supabase / CLI phía server)
+  const databaseUrl = (process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '').trim();
   if (databaseUrl) {
     let isUnixSocket = false;
     let sslModeParam: string | null = null;
@@ -260,7 +278,7 @@ export async function ensureRequiredSqlTables(
   if (!isSqlConfigured()) {
     throw new SqlDatabaseUnavailableError(
       'DB_UNCONFIGURED',
-      'Cloud SQL chưa được cấu hình biến kết nối trên máy chủ.',
+      'PostgreSQL chưa được cấu hình DATABASE_URL trên máy chủ.',
     );
   }
 
@@ -307,10 +325,10 @@ export async function ensureRequiredSqlTables(
     }
 
     if (missingParts.length > 0) {
-      console.error('Cloud SQL schema check failed, missing:', missingParts.join(', '));
+      console.error('PostgreSQL schema check failed, missing:', missingParts.join(', '));
       throw new SqlDatabaseUnavailableError(
         'DB_SCHEMA_NOT_READY',
-        'Cơ sở dữ liệu Cloud SQL chưa sẵn sàng bảng/cột cần thiết.',
+        'Cơ sở dữ liệu PostgreSQL chưa sẵn sàng bảng/cột cần thiết.',
       );
     }
 
@@ -318,10 +336,10 @@ export async function ensureRequiredSqlTables(
   } catch (err) {
     if (err instanceof SqlDatabaseUnavailableError) throw err;
     const errCode = (err as { code?: string })?.code || 'SQL_UNAVAILABLE';
-    console.error(`Cloud SQL connection check failed (${errCode})`);
+    console.error(`PostgreSQL connection check failed (${errCode})`);
     throw new SqlDatabaseUnavailableError(
       'DB_UNAVAILABLE',
-      'Kết nối Cloud SQL tạm thời gián đoạn.',
+      'Kết nối PostgreSQL tạm thời gián đoạn.',
       { cause: err },
     );
   }

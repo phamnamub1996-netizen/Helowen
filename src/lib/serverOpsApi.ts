@@ -1,4 +1,8 @@
-import { getSupabaseAccessToken, getSupabaseFunctionsUrl } from './supabase';
+import {
+  getSupabaseAccessToken,
+  getSupabaseFunctionsUrl,
+  getSupabasePublishableKey,
+} from './supabase';
 import type { CardTier, DirectInboxMessage, Voucher } from '../types';
 
 export interface ServerWheelSpinRecord {
@@ -89,7 +93,7 @@ function resolveFunctionUrl(path: string): string {
   const base = getSupabaseFunctionsUrl();
   if (!base) {
     throw new ServerOpsError(
-      'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY để gọi Supabase Edge Functions.',
+      'Chưa cấu hình VITE_SUPABASE_URL / VITE_SUPABASE_PUBLISHABLE_KEY để gọi Supabase Edge Functions.',
       503,
       'SUPABASE_NOT_CONFIGURED',
     );
@@ -106,11 +110,11 @@ async function getBearerHeaders(): Promise<Record<string, string>> {
       'AUTH_REQUIRED',
     );
   }
-  const anonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+  const publishableKey = getSupabasePublishableKey();
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
-    ...(anonKey ? { apikey: anonKey } : {}),
+    ...(publishableKey ? { apikey: publishableKey } : {}),
   };
 }
 

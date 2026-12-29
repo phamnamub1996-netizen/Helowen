@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BOOTSTRAP_ADMIN_EMAIL,
-  BOOTSTRAP_ADMIN_UID,
   extractUsernameFromAuthEmail as extractUsernameFromFirebaseEmail,
+  handleSupabaseAuthCallback,
   isMemberSyncEligible as isFirebaseMemberSyncEligible,
+  isSupabaseAdminUser,
   onAppAuthStateChanged,
+  refreshSupabaseBrowserSession,
+  sendSupabasePasswordReset,
   signInWithSupabaseGoogle as firebaseSignInWithGoogle,
   signOutSupabase as firebaseSignOut,
+  updateSupabasePassword,
   type AppAuthUser as User,
 } from '../lib/supabaseAuth';
 import { getSupabaseClient } from '../lib/supabase';
@@ -20,7 +23,6 @@ import {
   auth,
   changeFirebaseUserPassword,
   db,
-  handleFirestoreError,
   registerWithFirebaseUsername,
   signInWithFirebaseUsername,
 } from '../firebase';
@@ -135,22 +137,16 @@ import {
   updateUserTierViaServer,
 } from '../lib/serverOpsApi';
 import {
-  ADMIN_LOGIN_USERNAME,
   hashAccountPassword,
-  isReservedAdminUsername,
   normalizeReferralCode,
   normalizeUsername,
   validatePasswordChangeInput,
   validateRegistrationInput,
   verifyAccountPassword,
-  verifyAdminCredentials,
 } from '../lib/passwordAuth';
 import { hashWithdrawPin, verifyWithdrawPinHash } from '../lib/pinHash';
-import {
-  AUTO_CLOSE_DURATION_MS,
-  buildAutoProjectNotification,
-} from '../lib/projectSchedule';
-import { formatDate, formatVnd, todayIso } from '../lib/format';
+import { AUTO_CLOSE_DURATION_MS } from '../lib/projectSchedule';
+import { formatVnd, todayIso } from '../lib/format';
 import { formatBalanceAlertMessage, parseBalanceAlertNotice } from '../lib/balanceAlert';
 import { createRealtimeNotificationDoc, syncUserPresence } from '../lib/firestoreSync';
 import { dispatchServerWebPush } from '../lib/pwaPush';
@@ -538,31 +534,7 @@ function loadSharedState(): VinClubSharedState {
   }
 }
 
-const ADMIN_LOCAL_SESSION_KEY = 'vinclub.admin.local_session.v1';
-
-function readPersistedAdminSession(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.sessionStorage.getItem(ADMIN_LOCAL_SESSION_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writePersistedAdminSession(active: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (active) {
-      window.sessionStorage.setItem(ADMIN_LOCAL_SESSION_KEY, '1');
-    } else {
-      window.sessionStorage.removeItem(ADMIN_LOCAL_SESSION_KEY);
-    }
-  } catch {
-    // Bỏ qua nếu trình duyệt chặn sessionStorage
-  }
-}
-
-/** Trạng thái tài khoản & hệ thống dùng chung, đồng bộ thời gian thực qua Firebase Firestore + BroadcastChannel. */
+/** Trạng thái tài khoản & hệ thống dùng chung, đồng bộ thời gian thực qua Supabase Auth + Postgres Realtime + BroadcastChannel. */
 export function useAccount() {
   const [shared, setShared] = useState<VinClubSharedState>(() => loadSharedState());
   const sharedRef = useRef<VinClubSharedState>(shared);
@@ -570,11 +542,10 @@ export function useAccount() {
 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [isAuthenticated, setIsAuthenticated] = useState(() => readPersistedAdminSession());
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isFirebaseAdmin, setIsFirebaseAdmin] = useState(false);
-  const [isLocalAdminSession, setIsLocalAdminSession] = useState(() =>
-    readPersistedAdminSession(),
-  );
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const [authCallbackError, setAuthCallbackError] = useState<string | null>(null);
   const [remoteUserIds, setRemoteUserIds] = useState<string[]>([]);
   const [focusedAdminUserId, setFocusedAdminUserId] = useState<string | null>(null);
   const remoteUserIdsRef = useRef<Set<string>>(new Set());
@@ -588,7 +559,6 @@ export function useAccount() {
     phone: string;
     referralCode: string;
   } | null>(null);
-  const [firestoreError, setFirestoreError] = useState<Error | null>(null);
 
   const [settings, setSettings] = useState({
     notifyOffers: true,
@@ -734,31 +704,47 @@ export function useAccount() {
     }
   }, []);
 
-  // Theo dõi trạng thái xác thực Firebase Auth và khởi tạo hồ sơ hội viên trên Firestore.
+  // Xử lý OAuth callback (/auth/callback), theo dõi Supabase Auth và đồng bộ phiên làm việc.
   useEffect(() => {
     let cancelled = false;
-    const unsubscribe = onAppAuthStateChanged(async (user) => {
+
+    void handleSupabaseAuthCallback().then((result) => {
+      if (cancelled || !result.handled) return;
+      if (!result.ok && result.error) {
+        setAuthCallbackError(result.error);
+      } else if (result.isRecovery) {
+        setIsPasswordRecovery(true);
+      }
+    });
+
+    const onVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSupabaseBrowserSession();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityRefresh);
+
+    const unsubscribe = onAppAuthStateChanged(async (user, event) => {
       auth.currentUser = user;
       if (cancelled) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      }
       if (!user) {
         remoteUserIdsRef.current.clear();
         remoteDirectMsgIdsRef.current.clear();
         setRemoteUserIds([]);
         setFirebaseUser(null);
+        setIsAuthenticated(false);
         setIsFirebaseAdmin(false);
         setAuthReady(true);
         return;
       }
 
-      const isBootstrapAdmin = Boolean(
-        user.uid === BOOTSTRAP_ADMIN_UID ||
-          (user.emailVerified &&
-            user.email &&
-            user.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()),
-      );
-      const hasAdminDoc = await checkIsAdminDoc(user.uid);
+      const hasAdminRole = isSupabaseAdminUser(user);
+      const hasAdminDoc = hasAdminRole ? true : await checkIsAdminDoc(user.uid);
       if (cancelled) return;
-      const adminFlag = isBootstrapAdmin || hasAdminDoc;
+      const adminFlag = hasAdminRole || hasAdminDoc;
       const syncEligible = isFirebaseMemberSyncEligible(user);
       const cleanUsernameFromEmail = extractUsernameFromFirebaseEmail(user.email);
       const pendingMeta =
@@ -783,8 +769,7 @@ export function useAccount() {
             pendingRegistrationMetaRef.current = null;
           }
         } catch (error) {
-          // Giữ phiên hoạt động bằng hồ sơ cục bộ nếu Firestore tạm từ chối tạo hồ sơ mới
-          console.warn('Unable to ensure remote Firestore profile (continuing with local session):', error);
+          console.warn('Unable to ensure remote Supabase profile:', error);
         }
       }
       if (cancelled) return;
@@ -792,7 +777,7 @@ export function useAccount() {
       remoteUserIdsRef.current.add(user.uid);
       setRemoteUserIds(Array.from(remoteUserIdsRef.current));
 
-      // Đảm bảo tài khoản Firebase vừa đăng nhập trở thành activeUser ngay lập tức.
+      // Đảm bảo tài khoản Supabase vừa đăng nhập trở thành activeUser ngay lập tức.
       commitShared((prev) => {
         const exists = prev.users.some((u) => u.id === user.uid);
         if (exists) {
@@ -863,15 +848,12 @@ export function useAccount() {
       setFirebaseUser(user);
       setIsAuthenticated(true);
       setIsFirebaseAdmin(adminFlag);
-      if (user.uid === BOOTSTRAP_ADMIN_UID || isReservedAdminUsername(cleanUsernameFromEmail)) {
-        writePersistedAdminSession(true);
-        setIsLocalAdminSession(true);
-      }
       setAuthReady(true);
     });
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityRefresh);
       unsubscribe();
     };
   }, [commitShared]);
@@ -1461,32 +1443,163 @@ export function useAccount() {
           profile.tier === 'gold' || profile.tier === 'platinum' || profile.tier === 'diamond'
             ? profile.tier
             : 'member';
+        const remoteInfo =
+          profile.info && typeof profile.info === 'object'
+            ? (profile.info as Partial<PersonalInfo>)
+            : null;
+        const remoteKycStatus =
+          profile.kyc_status === 'verified' || profile.kyc_status === 'pending'
+            ? profile.kyc_status
+            : 'unverified';
+        const remoteCards = Array.isArray(profile.cards)
+          ? (profile.cards as AdminUserRecord['cards'])
+          : null;
+        const remoteVouchers = Array.isArray(profile.vouchers)
+          ? (profile.vouchers as AdminUserRecord['vouchers'])
+          : null;
+        const remoteSignedContracts = Array.isArray(profile.signed_contract_ids)
+          ? profile.signed_contract_ids.filter((id): id is string => typeof id === 'string')
+          : null;
+        const rawEmail = firebaseUser.email ?? '';
+        const isSyntheticEmail = rawEmail.toLowerCase().endsWith('@member.vinclub.app');
+        const resolvedEmail =
+          remoteInfo?.email ?? (isSyntheticEmail ? '' : rawEmail);
 
         remoteUserIdsRef.current.add(uid);
-        commitShared((prev) => ({
-          ...prev,
-          users: prev.users.map((u) =>
-            u.id === uid
-              ? {
-                  ...u,
-                  points: availableBalance,
-                  tier: nextTier,
-                  lockedProjectBalance: lockedBalance,
-                  totalProfitAccumulated: totalProfit,
-                  dailyInterestEnabled: Boolean(profile.daily_interest_enabled),
-                  accountLocked: Boolean(profile.account_locked),
-                  withdrawLocked: Boolean(profile.withdraw_locked),
-                  history: mappedHistory,
-                  investments: mappedInvestments,
-                  interestLogs: mappedInterestLogs,
-                }
-              : u,
-          ),
-          cskhMessages: [
-            ...prev.cskhMessages.filter((m) => m.userId !== uid),
-            ...mappedCskh,
-          ],
-        }));
+        commitShared((prev) => {
+          const exists = prev.users.some((u) => u.id === uid);
+          const mergeProfile = (u: AdminUserRecord): AdminUserRecord => ({
+            ...u,
+            fullName:
+              typeof profile.display_name === 'string' && profile.display_name.trim()
+                ? profile.display_name.trim().toUpperCase()
+                : u.fullName,
+            username:
+              typeof profile.username === 'string' && profile.username.trim()
+                ? profile.username.trim()
+                : u.username,
+            memberCode:
+              typeof profile.member_code === 'string' && profile.member_code.trim()
+                ? profile.member_code.trim()
+                : u.memberCode,
+            phone:
+              typeof profile.phone === 'string' && profile.phone.trim()
+                ? profile.phone.trim()
+                : u.phone,
+            referralCode:
+              typeof profile.referral_code === 'string'
+                ? profile.referral_code
+                : u.referralCode,
+            avatarUrl:
+              typeof profile.avatar_url === 'string'
+                ? profile.avatar_url
+                : u.avatarUrl,
+            registeredAt:
+              typeof profile.registered_at === 'string' && profile.registered_at.trim()
+                ? profile.registered_at
+                : u.registeredAt,
+            points: availableBalance,
+            availableBalance,
+            tier: nextTier,
+            tierLockedByAdmin: Boolean(profile.tier_locked_by_admin),
+            lockedProjectBalance: lockedBalance,
+            totalProfitAccumulated: totalProfit,
+            dailyInterestEnabled: Boolean(profile.daily_interest_enabled),
+            accountLocked: Boolean(profile.account_locked),
+            accountLockReason:
+              typeof profile.account_lock_reason === 'string'
+                ? profile.account_lock_reason
+                : null,
+            withdrawLocked: Boolean(profile.withdraw_locked),
+            withdrawLockReason:
+              typeof profile.withdraw_lock_reason === 'string'
+                ? profile.withdraw_lock_reason
+                : null,
+            info: {
+              ...u.info,
+              ...(remoteInfo ?? {}),
+              phone:
+                remoteInfo?.phone ??
+                (typeof profile.phone === 'string' && profile.phone.trim()
+                  ? profile.phone.trim()
+                  : u.info.phone),
+              email: resolvedEmail,
+            },
+            infoLocked: Boolean(profile.info_locked ?? u.infoLocked),
+            hasWithdrawPin: Boolean(profile.has_withdraw_pin ?? u.hasWithdrawPin),
+            withdrawPinHash:
+              typeof profile.withdraw_pin_hash === 'string'
+                ? profile.withdraw_pin_hash
+                : u.withdrawPinHash,
+            kyc: {
+              ...u.kyc,
+              status: remoteKycStatus,
+              frontImage:
+                typeof profile.kyc_front_path === 'string'
+                  ? profile.kyc_front_path
+                  : u.kyc.frontImage,
+              backImage:
+                typeof profile.kyc_back_path === 'string'
+                  ? profile.kyc_back_path
+                  : u.kyc.backImage,
+              submittedAt:
+                typeof profile.kyc_submitted_at === 'string'
+                  ? Date.parse(profile.kyc_submitted_at) || u.kyc.submittedAt
+                  : u.kyc.submittedAt,
+              approvedAt:
+                typeof profile.kyc_approved_at === 'string'
+                  ? Date.parse(profile.kyc_approved_at) || u.kyc.approvedAt
+                  : u.kyc.approvedAt,
+              rejectReason:
+                typeof profile.kyc_reject_reason === 'string'
+                  ? profile.kyc_reject_reason
+                  : u.kyc.rejectReason,
+            },
+            cards: remoteCards ?? u.cards,
+            vouchers: remoteVouchers ?? u.vouchers,
+            signedContractIds: remoteSignedContracts ?? u.signedContractIds,
+            cskhClearedBeforeMs:
+              typeof profile.cskh_cleared_before_ms === 'number'
+                ? profile.cskh_cleared_before_ms
+                : u.cskhClearedBeforeMs,
+            history: mappedHistory,
+            investments: mappedInvestments,
+            interestLogs: mappedInterestLogs,
+          });
+
+          const nextUsers = exists
+            ? prev.users.map((u) => (u.id === uid ? mergeProfile(u) : u))
+            : [
+                mergeProfile({
+                  ...EMPTY_FALLBACK_USER,
+                  id: uid,
+                  fullName: (
+                    (typeof profile.display_name === 'string' && profile.display_name) ||
+                    firebaseUser.displayName ||
+                    'HỘI VIÊN VINCLUB'
+                  ).toUpperCase(),
+                  username:
+                    (typeof profile.username === 'string' && profile.username) ||
+                    extractUsernameFromFirebaseEmail(firebaseUser.email) ||
+                    uid,
+                  memberCode:
+                    (typeof profile.member_code === 'string' && profile.member_code) ||
+                    sanitizeId(`VC-${uid.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32),
+                  registeredAt: nowDateTimeStr(),
+                }),
+                ...prev.users,
+              ];
+
+          return {
+            ...prev,
+            activeUserId: uid,
+            users: nextUsers,
+            cskhMessages: [
+              ...prev.cskhMessages.filter((m) => m.userId !== uid),
+              ...mappedCskh,
+            ],
+          };
+        });
       } catch {
         // Giữ nguyên dữ liệu hiện tại nếu mạng hoặc RLS tạm gián đoạn
       }
@@ -1555,10 +1668,9 @@ export function useAccount() {
       const record: AdminAuditLogRecord = {
         id: `audit-${now}-${Math.random().toString(36).slice(2, 6)}`,
         action: payload.action,
-        actorName: isFirebaseAdmin
-          ? firebaseUser?.displayName || firebaseUser?.email || 'Admin Firebase'
-          : 'leo1102 (Quản trị viên)',
-        actorEmail: isFirebaseAdmin ? firebaseUser?.email || '' : 'local-admin',
+        actorName:
+          firebaseUser?.displayName || firebaseUser?.email || 'Quản trị viên VinClub',
+        actorEmail: firebaseUser?.email || '',
         targetUserId: payload.targetUserId ?? null,
         targetLabel: payload.targetLabel ?? null,
         summary: payload.summary.slice(0, 500),
@@ -2027,13 +2139,12 @@ export function useAccount() {
 
   const userDirectMessages = useMemo(() => {
     const regMs = parseRegisteredAtMs(activeUser.registeredAt);
-    const isSeedDemoUser = activeUser.id === 'u-nam' || activeUser.id === 'u-linh' || activeUser.id === 'u-hung';
     return shared.directMessages.filter((m) => {
       if (m.targetUserId === activeUser.id) return true;
       if (m.targetUserId !== 'all') return false;
-      if (!isSeedDemoUser && m.id.startsWith('dm-seed-')) return false;
+      if (m.id.startsWith('dm-seed-')) return false;
       // Chỉ hiển thị thông báo chung phát sinh TỪ SAU thời điểm hội viên đăng ký
-      if (!isSeedDemoUser && regMs > 0 && m.createdAt < regMs - 60_000) return false;
+      if (regMs > 0 && m.createdAt < regMs - 60_000) return false;
       return true;
     });
   }, [shared.directMessages, activeUser.id, activeUser.registeredAt]);
@@ -2510,24 +2621,45 @@ export function useAccount() {
     });
   };
 
-  const isAdminAccess = isFirebaseAdmin || isLocalAdminSession;
+  const isAdminAccess = isFirebaseAdmin;
   const canChangePassword = Boolean(
     activeUser.passwordHash ||
       firebaseUser?.providerData.some((p) => p.providerId === 'password'),
   );
-
-  // Chỉ throw lỗi Firestore sau khi toàn bộ React hooks đã chạy đủ thứ tự.
-  if (firestoreError) {
-    throw firestoreError;
-  }
 
   return {
     authReady,
     firebaseUser,
     isAuthenticated,
     isFirebaseAdmin,
-    isLocalAdminSession,
+    isLocalAdminSession: false,
     isAdminAccess,
+    isPasswordRecovery,
+    authCallbackError,
+    clearAuthCallbackError: () => setAuthCallbackError(null),
+    dismissPasswordRecovery: () => {
+      setIsPasswordRecovery(false);
+      if (typeof window !== 'undefined' && window.location.pathname === '/auth/reset-password') {
+        window.history.replaceState({}, '', '/');
+      }
+    },
+    resetPasswordWithEmail: async (email: string) => sendSupabasePasswordReset(email),
+    completePasswordRecovery: async (
+      newPassword: string,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (newPassword.length < 6) {
+        return { ok: false, error: 'Mật khẩu mới phải có tối thiểu 6 ký tự.' };
+      }
+      const res = await updateSupabasePassword(newPassword);
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? 'Không thể đặt lại mật khẩu. Vui lòng thử lại.' };
+      }
+      setIsPasswordRecovery(false);
+      if (typeof window !== 'undefined' && window.location.pathname === '/auth/reset-password') {
+        window.history.replaceState({}, '', '/');
+      }
+      return { ok: true };
+    },
     canChangePassword,
     isFirebaseSyncedUser,
     signInWithGoogle: firebaseSignInWithGoogle,
@@ -2546,16 +2678,14 @@ export function useAccount() {
       if (auth.currentUser && auth.currentUser.uid === uid) {
         await syncUserPresence(uid, false, now);
       }
-      writePersistedAdminSession(false);
       setIsAuthenticated(false);
-      setIsLocalAdminSession(false);
+      setIsFirebaseAdmin(false);
+      setIsPasswordRecovery(false);
       setWheelState(createFreshWheelState());
-      if (auth.currentUser) {
-        try {
-          await firebaseSignOut();
-        } catch {
-          // Đã xóa trạng thái phiên trên giao diện
-        }
+      try {
+        await firebaseSignOut();
+      } catch {
+        // Đã xóa trạng thái phiên trên giao diện
       }
     },
 
@@ -3129,7 +3259,10 @@ export function useAccount() {
       confirmPassword: string;
       phone?: string;
       referralCode?: string;
-    }): Promise<{ ok: true; user: AdminUserRecord; firebaseSynced?: boolean } | { ok: false; error: string }> => {
+    }): Promise<
+      | { ok: true; user: AdminUserRecord; firebaseSynced?: boolean; needsEmailConfirmation?: boolean }
+      | { ok: false; error: string }
+    > => {
       const refCfg = sharedRef.current.referralConfig;
       const validation = validateRegistrationInput(payload, {
         allowedCodes: refCfg.codes,
@@ -3140,17 +3273,6 @@ export function useAccount() {
       }
 
       const cleanUsername = normalizeUsername(payload.username);
-      const duplicate = sharedRef.current.users.some(
-        (u) => u.username.trim().toLowerCase() === cleanUsername,
-      );
-      if (duplicate) {
-        return {
-          ok: false,
-          error: 'Tên tài khoản này đã tồn tại. Vui lòng chọn tên tài khoản khác hoặc đăng nhập.',
-        };
-      }
-
-      const passwordHash = await hashAccountPassword(payload.password);
       const cleanName = payload.fullName.trim().toUpperCase();
       const cleanPhone = (payload.phone ?? '').replace(/\s+/g, '');
       const cleanReferral = normalizeReferralCode(payload.referralCode ?? '');
@@ -3164,52 +3286,26 @@ export function useAccount() {
         referralCode: cleanReferral,
       };
 
-      // Đồng bộ tạo tài khoản trên Firebase Auth và tạo hồ sơ trên Firestore.
-      const fbReg = await registerWithFirebaseUsername(cleanUsername, payload.password, cleanName);
-      if (fbReg.code === 'auth/email-already-in-use') {
+      // Tạo tài khoản thật trên Supabase Auth (Email/Password)
+      const fbReg = await registerWithFirebaseUsername(cleanUsername, payload.password, cleanName, {
+        phone: cleanPhone,
+        referralCode: cleanReferral,
+      });
+
+      if (!fbReg.user) {
         pendingRegistrationMetaRef.current = null;
         return {
           ok: false,
-          error: 'Tên tài khoản này đã tồn tại trên hệ thống. Vui lòng chọn tên khác hoặc đăng nhập.',
-        };
-      }
-      if (fbReg.code === 'auth/weak-password') {
-        pendingRegistrationMetaRef.current = null;
-        return {
-          ok: false,
-          error: 'Mật khẩu đăng nhập phải gồm đúng 6 chữ số.',
+          error:
+            fbReg.code ||
+            'Không thể đăng ký tài khoản trên Supabase Auth. Vui lòng kiểm tra kết nối và thử lại.',
         };
       }
 
-      let firebaseSynced = false;
-      if (fbReg.user) {
-        try {
-          await ensureFirebaseUserProfile({
-            uid: fbReg.user.uid,
-            displayName: cleanName,
-            email: fbReg.user.email,
-            photoURL: null,
-            registeredAt,
-            username: cleanUsername,
-            phone: cleanPhone,
-            referralCode: cleanReferral,
-          });
-          remoteUserIdsRef.current.add(fbReg.user.uid);
-          setRemoteUserIds(Array.from(remoteUserIdsRef.current));
-          firebaseSynced = true;
-        } catch {
-          // onAuthStateChanged sẽ đồng bộ bổ sung nếu mạng tạm gián đoạn
-        } finally {
-          pendingRegistrationMetaRef.current = null;
-        }
-      } else {
-        pendingRegistrationMetaRef.current = null;
-      }
-
-      const newId = fbReg.user?.uid ?? `u-${now.getTime()}`;
-      const memberCode = fbReg.user
-        ? sanitizeId(`VC-${fbReg.user.uid.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32)
-        : `VC-${String(now.getTime()).slice(-8)}`;
+      const newId = fbReg.user.uid;
+      const memberCode = sanitizeId(`VC-${newId.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32);
+      const storedEmail = cleanUsername.includes('@') ? cleanUsername : '';
+      const passwordHash = await hashAccountPassword(payload.password);
 
       const newUser: AdminUserRecord = {
         id: newId,
@@ -3235,7 +3331,7 @@ export function useAccount() {
           gender: 'Chưa cập nhật',
           phone: cleanPhone,
           cccd: '',
-          email: '',
+          email: storedEmail,
           address: 'Chưa cập nhật',
           province: '',
           occupation: '',
@@ -3257,6 +3353,38 @@ export function useAccount() {
         signature: null,
         signedContractIds: [],
       };
+
+      // Nếu Supabase yêu cầu xác nhận email trước khi cấp session, thông báo rõ cho người dùng
+      if (fbReg.needsEmailConfirmation) {
+        pendingRegistrationMetaRef.current = null;
+        return {
+          ok: true,
+          user: newUser,
+          firebaseSynced: true,
+          needsEmailConfirmation: true,
+        };
+      }
+
+      let firebaseSynced = false;
+      try {
+        await ensureFirebaseUserProfile({
+          uid: fbReg.user.uid,
+          displayName: cleanName,
+          email: fbReg.user.email,
+          photoURL: null,
+          registeredAt,
+          username: cleanUsername,
+          phone: cleanPhone,
+          referralCode: cleanReferral,
+        });
+        remoteUserIdsRef.current.add(fbReg.user.uid);
+        setRemoteUserIds(Array.from(remoteUserIdsRef.current));
+        firebaseSynced = true;
+      } catch {
+        // Trigger auth.users hoặc lần đăng nhập kế tiếp sẽ tiếp tục đồng bộ hồ sơ
+      } finally {
+        pendingRegistrationMetaRef.current = null;
+      }
 
       const welcomeNotice = buildWelcomeNotification(newId, now);
       commitShared((prev) => {
@@ -3291,43 +3419,42 @@ export function useAccount() {
     }): Promise<{ ok: true; user: AdminUserRecord; isAdmin?: boolean } | { ok: false; error: string }> => {
       const cleanUsername = normalizeUsername(payload.username);
       if (!cleanUsername || !payload.password) {
-        return { ok: false, error: 'Vui lòng nhập đầy đủ tên tài khoản và mật khẩu.' };
+        return { ok: false, error: 'Vui lòng nhập đầy đủ email/tên tài khoản và mật khẩu.' };
       }
 
-      // Kiểm tra đăng nhập tài khoản Quản trị viên có sẵn
-      if (isReservedAdminUsername(cleanUsername)) {
-        const fbAdminLogin = await signInWithFirebaseUsername(ADMIN_LOGIN_USERNAME, payload.password);
-        const hashVerified = fbAdminLogin.user
-          ? true
-          : await verifyAdminCredentials(cleanUsername, payload.password);
+      // Xác thực trực tiếp qua Supabase Auth (Single Source of Truth, không dùng tài khoản mẫu/cục bộ)
+      const fbLogin = await signInWithFirebaseUsername(cleanUsername, payload.password);
+      if (!fbLogin.user) {
+        return {
+          ok: false,
+          error: fbLogin.code || 'Email/tên tài khoản hoặc mật khẩu không chính xác.',
+        };
+      }
 
-        if (!hashVerified) {
-          return { ok: false, error: 'Tên tài khoản hoặc mật khẩu không chính xác.' };
-        }
-
-        // Nếu Email/Password đã bật nhưng tài khoản Admin chưa khởi tạo trên Firebase Auth, tự động khởi tạo UID.
-        if (!fbAdminLogin.user && !fbAdminLogin.providerDisabled) {
-          void registerWithFirebaseUsername(
-            ADMIN_LOGIN_USERNAME,
-            payload.password,
-            'QUẢN TRỊ VIÊN VINCLUB',
-          );
-        }
-
-        const adminProfile: AdminUserRecord =
-          sharedRef.current.users.find((u) => u.id === sharedRef.current.activeUserId) ??
-          sharedRef.current.users[0] ?? {
-            id: fbAdminLogin.user?.uid ?? 'admin-leo1102',
-            fullName: 'QUẢN TRỊ VIÊN VINCLUB',
-            username: ADMIN_LOGIN_USERNAME,
+      const uid = fbLogin.user.uid;
+      const isAdmin = isSupabaseAdminUser(fbLogin.user) || (await checkIsAdminDoc(uid));
+      remoteUserIdsRef.current.add(uid);
+      setRemoteUserIds(Array.from(remoteUserIdsRef.current));
+      const passwordHash = await hashAccountPassword(payload.password);
+      const now = new Date();
+      const rawEmail = fbLogin.user.email ?? '';
+      const storedEmail = rawEmail.toLowerCase().endsWith('@member.vinclub.app') ? '' : rawEmail;
+      const existingLocal = sharedRef.current.users.find((u) => u.id === uid);
+      const syncedUser: AdminUserRecord = existingLocal
+        ? { ...existingLocal, username: cleanUsername, passwordHash }
+        : {
+            id: uid,
+            fullName: (fbLogin.user.displayName?.trim() || cleanUsername).toUpperCase(),
+            username: cleanUsername,
             phone: '',
             passwordMask: '••••••••',
+            passwordHash,
             referralCode: '',
-            registeredAt: nowDateTimeStr(),
-            memberCode: 'VC-ADMIN',
-            avatarUrl: null,
+            registeredAt: nowDateTimeStr(now),
+            memberCode: sanitizeId(`VC-${uid.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32),
+            avatarUrl: fbLogin.user.photoURL ?? null,
             points: 0,
-            tier: 'diamond',
+            tier: isAdmin ? 'diamond' : 'member',
             availableBalance: 0,
             lockedProjectBalance: 0,
             totalProfitAccumulated: 0,
@@ -3338,19 +3465,19 @@ export function useAccount() {
               gender: 'Chưa cập nhật',
               phone: '',
               cccd: '',
-              email: '',
+              email: storedEmail,
               address: 'Chưa cập nhật',
               province: '',
-              occupation: 'Quản trị viên hệ thống',
+              occupation: '',
             },
             infoLocked: false,
             hasWithdrawPin: false,
             kyc: {
-              status: 'verified',
+              status: 'unverified',
               frontImage: null,
               backImage: null,
               submittedAt: null,
-              approvedAt: Date.now(),
+              approvedAt: null,
             },
             cards: [],
             vouchers: [],
@@ -3361,128 +3488,29 @@ export function useAccount() {
             signedContractIds: [],
           };
 
-        writePersistedAdminSession(true);
-        setIsLocalAdminSession(true);
-        setIsAuthenticated(true);
-        return {
-          ok: true,
-          isAdmin: true,
-          user: { ...adminProfile, fullName: 'Quản trị viên VinClub' },
-        };
-      }
+      void ensureFirebaseUserProfile({
+        uid,
+        displayName: syncedUser.fullName,
+        email: fbLogin.user.email,
+        photoURL: syncedUser.avatarUrl,
+        registeredAt: syncedUser.registeredAt,
+        username: extractUsernameFromFirebaseEmail(fbLogin.user.email) || cleanUsername,
+        phone: syncedUser.phone,
+        referralCode: syncedUser.referralCode,
+      }).catch(() => {
+        // Bỏ qua nếu trigger đã tạo hồ sơ
+      });
 
-      const match = sharedRef.current.users.find(
-        (u) => u.username.trim().toLowerCase() === cleanUsername,
-      );
-      if (match && match.passwordHash) {
-        const valid = await verifyAccountPassword(payload.password, match.passwordHash);
-        if (valid) {
-          if (match.accountLocked) {
-            return {
-              ok: false,
-              error: match.accountLockReason
-                ? `Tài khoản đang bị tạm khóa: ${match.accountLockReason}. Vui lòng liên hệ CSKH.`
-                : 'Tài khoản của bạn đang bị Quản trị viên tạm khóa. Vui lòng liên hệ CSKH để được hỗ trợ.',
-            };
-          }
-          // Đồng bộ phiên Firebase Auth nếu tài khoản cũng tồn tại trên Firebase
-          const fbRes = await signInWithFirebaseUsername(cleanUsername, payload.password);
-          const resolvedUid = fbRes.user?.uid ?? match.id;
-          if (fbRes.user) {
-            void ensureFirebaseUserProfile({
-              uid: fbRes.user.uid,
-              displayName: match.fullName,
-              email: fbRes.user.email,
-              photoURL: match.avatarUrl,
-              registeredAt: match.registeredAt,
-              username: cleanUsername,
-              phone: match.phone,
-              referralCode: match.referralCode,
-            }).catch(() => {
-              // Giữ phiên đăng nhập ổn định nếu tạm mất mạng
-            });
-          }
-          commitShared((prev) => ({
-            ...prev,
-            activeUserId: resolvedUid,
-          }));
-          writePersistedAdminSession(false);
-          setIsLocalAdminSession(false);
-          setIsAuthenticated(true);
-          return { ok: true, user: match };
-        }
-      }
-
-      // Thử đăng nhập trực tiếp qua Firebase Auth (cho tài khoản đăng ký trên thiết bị khác)
-      const fbLogin = await signInWithFirebaseUsername(cleanUsername, payload.password);
-      if (fbLogin.user) {
-        const uid = fbLogin.user.uid;
-        remoteUserIdsRef.current.add(uid);
-        setRemoteUserIds(Array.from(remoteUserIdsRef.current));
-        const passwordHash = await hashAccountPassword(payload.password);
-        const now = new Date();
-        const existingLocal = sharedRef.current.users.find((u) => u.id === uid);
-        const syncedUser: AdminUserRecord = existingLocal
-          ? { ...existingLocal, username: cleanUsername, passwordHash }
-          : {
-              id: uid,
-              fullName: (fbLogin.user.displayName?.trim() || cleanUsername).toUpperCase(),
-              username: cleanUsername,
-              phone: '',
-              passwordMask: '••••••••',
-              passwordHash,
-              referralCode: '',
-              registeredAt: nowDateTimeStr(now),
-              memberCode: sanitizeId(`VC-${uid.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32),
-              avatarUrl: fbLogin.user.photoURL ?? null,
-              points: 0,
-              tier: 'member',
-              availableBalance: 0,
-              lockedProjectBalance: 0,
-              totalProfitAccumulated: 0,
-              lastInterestDate: null,
-              dailyInterestEnabled: false,
-              info: {
-                birthday: 'Chưa cập nhật',
-                gender: 'Chưa cập nhật',
-                phone: '',
-                cccd: '',
-                email: '',
-                address: 'Chưa cập nhật',
-                province: '',
-                occupation: '',
-              },
-              infoLocked: false,
-              hasWithdrawPin: false,
-              kyc: {
-                status: 'unverified',
-                frontImage: null,
-                backImage: null,
-                submittedAt: null,
-                approvedAt: null,
-              },
-              cards: [],
-              vouchers: [],
-              history: [],
-              investments: [],
-              interestLogs: [],
-              signature: null,
-              signedContractIds: [],
-            };
-
-        commitShared((prev) => ({
-          ...prev,
-          activeUserId: uid,
-          users: prev.users.some((u) => u.id === uid)
-            ? prev.users.map((u) => (u.id === uid ? syncedUser : u))
-            : [syncedUser, ...prev.users],
-        }));
-        setIsLocalAdminSession(false);
-        setIsAuthenticated(true);
-        return { ok: true, user: syncedUser };
-      }
-
-      return { ok: false, error: 'Tên tài khoản hoặc mật khẩu không chính xác.' };
+      commitShared((prev) => ({
+        ...prev,
+        activeUserId: uid,
+        users: prev.users.some((u) => u.id === uid)
+          ? prev.users.map((u) => (u.id === uid ? syncedUser : u))
+          : [syncedUser, ...prev.users],
+      }));
+      setIsFirebaseAdmin(isAdmin);
+      setIsAuthenticated(true);
+      return { ok: true, user: syncedUser, isAdmin };
     },
 
     changeAccountPassword: async (payload: {
@@ -4143,7 +4171,10 @@ export function useAccount() {
       const box: { current: CskhChatMessage | null } = { current: null };
       let targetUid = sharedRef.current.activeUserId;
       commitShared((prev) => {
-        const user = prev.users.find((u) => u.id === prev.activeUserId) ?? prev.users[0];
+        const user =
+          prev.users.find((u) => u.id === prev.activeUserId) ??
+          prev.users[0] ??
+          EMPTY_FALLBACK_USER;
         targetUid = user.id;
         const prevCleared =
           typeof user.cskhClearedBeforeMs === 'number' && Number.isFinite(user.cskhClearedBeforeMs)
@@ -4164,13 +4195,15 @@ export function useAccount() {
         return {
           ...prev,
           cskhMessages: [...prev.cskhMessages, nextMsg],
-          cskhUnreadByAdmin: {
-            ...prev.cskhUnreadByAdmin,
-            [user.id]: (prev.cskhUnreadByAdmin[user.id] ?? 0) + 1,
-          },
+          cskhUnreadByAdmin: user.id
+            ? {
+                ...prev.cskhUnreadByAdmin,
+                [user.id]: (prev.cskhUnreadByAdmin[user.id] ?? 0) + 1,
+              }
+            : prev.cskhUnreadByAdmin,
         };
       });
-      if (box.current && canSyncActiveToFirestore(targetUid)) {
+      if (box.current && targetUid && canSyncActiveToFirestore(targetUid)) {
         const msg = box.current;
         runFirestoreAsync(() => createCskhMessageDoc(targetUid, msg));
       }
@@ -4598,7 +4631,6 @@ export function useAccount() {
               : 'Quản trị viên khấu trừ số dư');
           const txCode = makeTxCode('ADM', now);
           const absAmount = Math.abs(actualDelta);
-          const sign = actualDelta > 0 ? '+' : '-';
           const nextPoints = Math.max(0, prevBalance + actualDelta);
 
           const entry: PointEntry = {

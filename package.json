@@ -11,6 +11,9 @@
     "typecheck": "tsc",
     "lint": "eslint --config eslint.config.js legacy/firebase-node/firestore.rules",
     "test": "node --import tsx --test tests/*.test.ts",
+    "db:check": "tsx src/db/runSupabaseMigrations.ts --check",
+    "db:migrate:supabase": "tsx src/db/runSupabaseMigrations.ts",
+    "db:seed:supabase": "tsx src/db/runSupabaseMigrations.ts --seed",
     "db:migrate:safe": "tsx src/db/migrate.ts"
   },
   "dependencies": {

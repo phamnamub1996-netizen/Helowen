@@ -17,7 +17,6 @@ function makeTimestamp(ms: number): TimestampLike {
   };
 }
 
-type DocumentData = Record<string, unknown>;
 import {
   formatBankingCommaNumber,
   formatShortVietnamTimestamp,
@@ -341,57 +340,6 @@ export function formatVinClubSmsBody(item: VinClubNotification): string {
   }
 
   return raw;
-}
-
-function mapFirestoreDoc(
-  docId: string,
-  data: DocumentData,
-  currentUserId: string,
-): VinClubNotification {
-  const rawType = data.type;
-  const type: VinClubNotificationType =
-    rawType === 'in' || rawType === 'out' || rawType === 'project' || rawType === 'system'
-      ? rawType
-      : 'system';
-
-  const maybeCreatedAt = data.createdAt as { toMillis?: unknown } | null | undefined;
-  const createdAt: TimestampLike | null =
-    maybeCreatedAt && typeof maybeCreatedAt.toMillis === 'function'
-      ? (maybeCreatedAt as TimestampLike)
-      : null;
-
-  const readByUserIds = Array.isArray(data.readByUserIds)
-    ? data.readByUserIds.filter((x): x is string => typeof x === 'string')
-    : undefined;
-
-  const userId = typeof data.userId === 'string' && data.userId ? data.userId : currentUserId;
-  const rawIsRead = Boolean(data.isRead);
-  const isRead =
-    userId === 'all'
-      ? rawIsRead || Boolean(readByUserIds?.includes(currentUserId))
-      : rawIsRead;
-
-  return {
-    id: typeof data.id === 'string' && data.id ? data.id : docId,
-    userId,
-    type,
-    title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Thông báo VinClub',
-    content: typeof data.content === 'string' ? data.content.trim() : '',
-    amount: typeof data.amount === 'string' ? data.amount : undefined,
-    balance: typeof data.balance === 'string' ? data.balance : undefined,
-    account: typeof data.account === 'string' ? data.account : undefined,
-    imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : undefined,
-    projectName: typeof data.projectName === 'string' ? data.projectName : undefined,
-    badgeText: typeof data.badgeText === 'string' ? data.badgeText : undefined,
-    interestRate: typeof data.interestRate === 'string' ? data.interestRate : undefined,
-    minInvest: typeof data.minInvest === 'string' ? data.minInvest : undefined,
-    actionUrl: typeof data.actionUrl === 'string' ? data.actionUrl : undefined,
-    isRead,
-    readByUserIds,
-    createdAt,
-    createdMs: createdAt ? createdAt.toMillis() : Date.now(),
-    source: 'firestore',
-  };
 }
 
 function mapLegacyDirectMessage(

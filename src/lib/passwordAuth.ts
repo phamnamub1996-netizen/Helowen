@@ -1,18 +1,22 @@
 /**
- * Chuẩn hóa & xác thực tên tài khoản và mật khẩu với PBKDF2-SHA256 có muối ngẫu nhiên.
- * Tuyệt đối không lưu hoặc ghi log mật khẩu dạng văn bản thuần.
+ * Chuẩn hóa & xác thực tên tài khoản / email và mật khẩu.
+ * Xác thực tài khoản & phân quyền quản trị luôn thực hiện phía máy chủ qua Supabase Auth,
+ * tuyệt đối không lưu hash mật khẩu hoặc thông tin đăng nhập cứng trong mã nguồn frontend.
  */
 
 const USERNAME_PATTERN = /^[a-z0-9._-]{4,32}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 export const LOGIN_PASSWORD_PATTERN = /^\d{6}$/;
+export const MIN_PASSWORD_LENGTH = 6;
+export const MAX_PASSWORD_LENGTH = 128;
+
 const PBKDF2_ITERATIONS = 120_000;
 const SALT_BYTES = 16;
 const HASH_BITS = 256;
 
-export const ADMIN_LOGIN_USERNAME = 'leo1102';
+const RESERVED_USERNAMES = new Set(['admin', 'root', 'system', 'superadmin', 'vinclub']);
+
 export const REQUIRED_REFERRAL_CODE = 'V-ECU';
-const ADMIN_CREDENTIAL_HASH =
-  'pbkdf2_sha256$28e1dcf7c92f282102c2117613802541$3b224e856eab8ac1653f534f72d8d7fbc3cd174f4b11a513ca4e631b0219cafb';
 
 export interface RegistrationValidationInput {
   fullName: string;
@@ -38,12 +42,17 @@ export function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+export function isValidEmail(raw: string): boolean {
+  return EMAIL_PATTERN.test(normalizeUsername(raw));
+}
+
 export function isValidUsername(raw: string): boolean {
-  return USERNAME_PATTERN.test(normalizeUsername(raw));
+  const normalized = normalizeUsername(raw);
+  return USERNAME_PATTERN.test(normalized) || EMAIL_PATTERN.test(normalized);
 }
 
 export function isReservedAdminUsername(raw: string): boolean {
-  return normalizeUsername(raw) === ADMIN_LOGIN_USERNAME;
+  return RESERVED_USERNAMES.has(normalizeUsername(raw));
 }
 
 export function sanitizeSixDigitPassword(raw: string): string {
@@ -54,6 +63,10 @@ export function isValidSixDigitPassword(raw: string): boolean {
   return LOGIN_PASSWORD_PATTERN.test(raw);
 }
 
+export function isValidAccountPassword(raw: string): boolean {
+  return raw.length >= MIN_PASSWORD_LENGTH && raw.length <= MAX_PASSWORD_LENGTH;
+}
+
 export function normalizeReferralCode(raw: string): string {
   return raw.trim().toUpperCase();
 }
@@ -61,10 +74,11 @@ export function normalizeReferralCode(raw: string): string {
 export function isValidReferralCode(
   raw: string | undefined,
   allowedCodes: readonly string[] = [REQUIRED_REFERRAL_CODE],
-  requireReferral = true,
+  requireReferral = false,
 ): boolean {
   const normalized = normalizeReferralCode(raw ?? '');
   if (!requireReferral && !normalized) return true;
+  if (!normalized) return false;
   const normalizedList = allowedCodes
     .map((c) => normalizeReferralCode(c))
     .filter((c) => c.length > 0);
@@ -77,16 +91,16 @@ export function getPasswordStrength(password: string): {
   label: string;
 } {
   if (!password) return { level: 0, label: '' };
-  if (!LOGIN_PASSWORD_PATTERN.test(password)) {
-    return { level: 1, label: 'Chưa đủ 6 số' };
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return { level: 1, label: 'Cần ít nhất 6 ký tự' };
   }
-  const uniqueDigits = new Set(password.split('')).size;
+  const uniqueChars = new Set(password.split('')).size;
   const sequential = '01234567890123456789';
   const reversed = '98765432109876543210';
-  if (uniqueDigits === 1 || sequential.includes(password) || reversed.includes(password)) {
+  if (uniqueChars <= 2 || sequential.includes(password) || reversed.includes(password)) {
     return { level: 1, label: 'Dễ đoán' };
   }
-  if (uniqueDigits <= 2) {
+  if (password.length < 8) {
     return { level: 2, label: 'Trung bình' };
   }
   return { level: 3, label: 'An toàn' };
@@ -105,7 +119,8 @@ export function validateRegistrationInput(
   if (!isValidUsername(username)) {
     return {
       ok: false,
-      error: 'Tên tài khoản gồm 4–32 ký tự (chữ không dấu, số, dấu chấm, gạch dưới hoặc gạch ngang).',
+      error:
+        'Vui lòng nhập email hợp lệ hoặc tên tài khoản 4–32 ký tự (chữ không dấu, số, dấu chấm, gạch dưới, gạch ngang).',
     };
   }
   if (isReservedAdminUsername(username)) {
@@ -120,8 +135,8 @@ export function validateRegistrationInput(
     return { ok: false, error: 'Số điện thoại không hợp lệ (gồm 9–12 chữ số).' };
   }
 
-  if (!isValidSixDigitPassword(input.password)) {
-    return { ok: false, error: 'Mật khẩu đăng nhập phải gồm đúng 6 chữ số.' };
+  if (!isValidAccountPassword(input.password)) {
+    return { ok: false, error: 'Mật khẩu đăng nhập phải có ít nhất 6 ký tự.' };
   }
   if (input.password !== input.confirmPassword) {
     return { ok: false, error: 'Mật khẩu xác nhận chưa trùng khớp.' };
@@ -130,7 +145,7 @@ export function validateRegistrationInput(
     !isValidReferralCode(
       input.referralCode,
       referralOptions?.allowedCodes,
-      referralOptions?.requireReferral ?? true,
+      referralOptions?.requireReferral ?? false,
     )
   ) {
     return { ok: false, error: 'Mã giới thiệu không hợp lệ.' };
@@ -145,8 +160,8 @@ export function validatePasswordChangeInput(
   if (!input.currentPassword) {
     return { ok: false, error: 'Vui lòng nhập mật khẩu hiện tại.' };
   }
-  if (!isValidSixDigitPassword(input.newPassword)) {
-    return { ok: false, error: 'Mật khẩu mới phải gồm đúng 6 chữ số.' };
+  if (!isValidAccountPassword(input.newPassword)) {
+    return { ok: false, error: 'Mật khẩu mới phải có ít nhất 6 ký tự.' };
   }
   if (input.newPassword === input.currentPassword) {
     return { ok: false, error: 'Mật khẩu mới cần khác với mật khẩu hiện tại.' };
@@ -155,14 +170,6 @@ export function validatePasswordChangeInput(
     return { ok: false, error: 'Xác nhận mật khẩu mới chưa trùng khớp.' };
   }
   return { ok: true };
-}
-
-export async function verifyAdminCredentials(
-  username: string,
-  password: string,
-): Promise<boolean> {
-  if (!isReservedAdminUsername(username) || !password) return false;
-  return verifyAccountPassword(password, ADMIN_CREDENTIAL_HASH);
 }
 
 function bytesToHex(bytes: Uint8Array): string {

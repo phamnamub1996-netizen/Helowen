@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertCircle, Headset, Loader2, RotateCcw, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Headset, Loader2, Mail, RotateCcw, X } from 'lucide-react';
 import {
   isReservedAdminUsername,
+  isValidAccountPassword,
+  isValidEmail,
   isValidReferralCode,
-  isValidSixDigitPassword,
   isValidUsername,
   normalizeReferralCode,
   normalizeUsername,
-  sanitizeSixDigitPassword,
 } from '../lib/passwordAuth';
 import type { AdminUserRecord, ReferralConfig } from '../types';
 
@@ -29,8 +29,17 @@ interface AuthPortalProps {
     confirmPassword: string;
     phone?: string;
     referralCode?: string;
-  }) => Promise<{ ok: true; user: AdminUserRecord; firebaseSynced?: boolean } | { ok: false; error: string }>;
+  }) => Promise<
+    | { ok: true; user: AdminUserRecord; firebaseSynced?: boolean; needsEmailConfirmation?: boolean }
+    | { ok: false; error: string }
+  >;
   onGoogleSignIn: () => Promise<unknown>;
+  onResetPassword?: (email: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  isPasswordRecovery?: boolean;
+  onCompletePasswordRecovery?: (newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  onDismissPasswordRecovery?: () => void;
+  authCallbackError?: string | null;
+  onClearAuthCallbackError?: () => void;
   referralConfig?: ReferralConfig;
   onOpenSupport?: (presetMessage?: string) => void;
   onAuthSuccess?: (message: string, meta?: { isAdmin?: boolean }) => void;
@@ -319,6 +328,12 @@ export default function AuthPortal({
   onLogin,
   onRegister,
   onGoogleSignIn,
+  onResetPassword,
+  isPasswordRecovery = false,
+  onCompletePasswordRecovery,
+  onDismissPasswordRecovery,
+  authCallbackError,
+  onClearAuthCallbackError,
   referralConfig,
   onOpenSupport,
   onAuthSuccess,
@@ -357,9 +372,26 @@ export default function AuthPortal({
   const [loginDoneBoost, setLoginDoneBoost] = useState(false);
 
   const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
+  const [forgotResult, setForgotResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryConfirm, setRecoveryConfirm] = useState('');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+
   const [error, setError] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+
+  useEffect(() => {
+    if (authCallbackError) {
+      setError(authCallbackError);
+      onClearAuthCallbackError?.();
+    }
+  }, [authCallbackError, onClearAuthCallbackError]);
 
   const timersRef = useRef<number[]>([]);
 
@@ -396,6 +428,7 @@ export default function AuthPortal({
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
     setError(null);
+    setInfoNotice(null);
     setLoginTried(false);
     setRegisterTried(false);
     setLoginDoneBoost(false);
@@ -405,8 +438,6 @@ export default function AuthPortal({
     setShowConfirmPassword(false);
   };
 
-  const isAdminLoginInput = mode === 'login' && isReservedAdminUsername(username);
-
   const registerChecks = useMemo(() => {
     const cleanPhone = phone.replace(/[\s.-]/g, '');
     const phoneDigits = cleanPhone.replace(/\D/g, '');
@@ -414,14 +445,15 @@ export default function AuthPortal({
       name: fullName.trim().length >= 2,
       user: isValidUsername(username) && !isReservedAdminUsername(username),
       phone:
+        phoneDigits.length === 0 ||
         /^(0|\+?84)\d{9}$/.test(cleanPhone) ||
         (phoneDigits.length >= 9 && phoneDigits.length <= 12),
-      pw: isValidSixDigitPassword(password),
+      pw: isValidAccountPassword(password),
       pw2: confirmPassword !== '' && confirmPassword === password,
       ref: isValidReferralCode(
         referralCode,
         referralConfig?.codes,
-        referralConfig?.required ?? true,
+        referralConfig?.required ?? false,
       ),
       agree: agreeTerms,
     };
@@ -458,7 +490,7 @@ export default function AuthPortal({
   const loginPasswordErr = (() => {
     if (!loginTried) return '';
     if (!password) return 'Chưa nhập';
-    if (!isAdminLoginInput && !isValidSixDigitPassword(password)) return 'Cần đủ 6 chữ số';
+    if (!isValidAccountPassword(password)) return 'Cần ít nhất 6 ký tự';
     return '';
   })();
 
@@ -467,9 +499,10 @@ export default function AuthPortal({
     if (busy || googleBusy) return;
     setLoginTried(true);
     setError(null);
+    setInfoNotice(null);
 
     if (!username.trim() || !password) return;
-    if (!isAdminLoginInput && !isValidSixDigitPassword(password)) return;
+    if (!isValidAccountPassword(password)) return;
 
     setBusy(true);
     try {
@@ -499,6 +532,7 @@ export default function AuthPortal({
     if (busy || googleBusy) return;
     setRegisterTried(true);
     setError(null);
+    setInfoNotice(null);
 
     if (registerCompletedSteps < 7) return;
 
@@ -521,6 +555,15 @@ export default function AuthPortal({
       } catch {
         // Bỏ qua nếu trình duyệt chặn lưu trữ
       }
+      if (res.needsEmailConfirmation) {
+        setMode('login');
+        setPassword('');
+        setConfirmPassword('');
+        setInfoNotice(
+          'Đăng ký thành công! Vui lòng mở email của bạn và nhấn vào liên kết xác nhận để kích hoạt tài khoản trước khi đăng nhập.',
+        );
+        return;
+      }
       onAuthSuccess?.(`Đăng ký thành công. Chào mừng ${res.user.fullName} đến với VinClub`);
     } finally {
       setBusy(false);
@@ -530,28 +573,77 @@ export default function AuthPortal({
   const handleGoogleLogin = async () => {
     if (busy || googleBusy) return;
     setError(null);
+    setInfoNotice(null);
     setGoogleBusy(true);
     try {
-      await onGoogleSignIn();
+      const result = (await onGoogleSignIn()) as { redirecting?: boolean } | undefined;
+      if (result?.redirecting) {
+        setInfoNotice('Đang chuyển hướng sang Google để xác thực tài khoản...');
+        return;
+      }
       onAuthSuccess?.('Đăng nhập Google thành công');
     } catch (err) {
-      const code = (err as { code?: string })?.code ?? '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setError(null);
-      } else {
-        setError('Không thể đăng nhập bằng Google lúc này. Vui lòng thử lại.');
-      }
-    } finally {
+      const msg = err instanceof Error ? err.message : '';
+      setError(msg || 'Không thể đăng nhập bằng Google lúc này. Vui lòng thử lại.');
       setGoogleBusy(false);
     }
   };
 
-  const handlePasswordChange = (raw: string) => {
-    if (isAdminLoginInput) {
-      setPassword(raw);
-    } else {
-      setPassword(sanitizeSixDigitPassword(raw));
+  const handleForgotSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (forgotBusy || !onResetPassword) return;
+    const candidate = forgotEmail.trim();
+    if (!isValidEmail(candidate)) {
+      setForgotResult({
+        ok: false,
+        text: 'Vui lòng nhập địa chỉ email hợp lệ đã đăng ký tài khoản.',
+      });
+      return;
     }
+    setForgotBusy(true);
+    setForgotResult(null);
+    try {
+      const res = await onResetPassword(candidate);
+      setForgotResult({
+        ok: res.ok,
+        text: res.ok
+          ? res.message || 'Đã gửi liên kết đặt lại mật khẩu tới email của bạn.'
+          : res.error || 'Không thể gửi email đặt lại mật khẩu lúc này.',
+      });
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  const handleRecoverySubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (recoveryBusy || !onCompletePasswordRecovery) return;
+    setRecoveryError(null);
+    if (!isValidAccountPassword(recoveryPassword)) {
+      setRecoveryError('Mật khẩu mới cần tối thiểu 6 ký tự.');
+      return;
+    }
+    if (recoveryPassword !== recoveryConfirm) {
+      setRecoveryError('Mật khẩu xác nhận chưa trùng khớp.');
+      return;
+    }
+    setRecoveryBusy(true);
+    try {
+      const res = await onCompletePasswordRecovery(recoveryPassword);
+      if (!res.ok) {
+        setRecoveryError(res.error || 'Không thể cập nhật mật khẩu mới.');
+        return;
+      }
+      setRecoveryPassword('');
+      setRecoveryConfirm('');
+      setInfoNotice('Đặt lại mật khẩu thành công! Bạn có thể đăng nhập bằng mật khẩu mới.');
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handlePasswordChange = (raw: string) => {
+    setPassword(raw.slice(0, 128));
     setLoginDoneBoost(false);
     if (error) setError(null);
   };
@@ -625,6 +717,17 @@ export default function AuthPortal({
             </div>
           </div>
 
+          {/* Thông báo trạng thái / xác nhận email */}
+          {infoNotice && (
+            <div
+              role="status"
+              className="mb-4 flex items-start gap-2.5 rounded-[14px] border-2 border-[#B7E4C7] bg-white/95 px-3.5 py-2.5 text-[13.5px] leading-snug font-medium text-[#1B5E20] shadow-xs"
+            >
+              <CheckCircle2 size={17} strokeWidth={2.1} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 break-words">{infoNotice}</span>
+            </div>
+          )}
+
           {/* Thông báo lỗi hệ thống (nếu có) */}
           {error && (
             <div
@@ -639,11 +742,11 @@ export default function AuthPortal({
           {mode === 'login' ? (
             <form onSubmit={handleLoginSubmit} noValidate className="flex flex-col">
               <div className="flex flex-col gap-3.5">
-                {/* Tên tài khoản */}
+                {/* Email hoặc tên tài khoản */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-login-id" className="font-semibold text-[#1B0B66]">
-                      Tên tài khoản
+                      Email hoặc tên tài khoản
                     </label>
                     <span role="alert" className="text-[12.5px] font-semibold text-[#B8124F]">
                       {loginUsernameErr}
@@ -655,21 +758,18 @@ export default function AuthPortal({
                     autoComplete="username"
                     autoCapitalize="none"
                     spellCheck={false}
+                    placeholder="email@domain.com hoặc tên tài khoản"
                     value={username}
                     onChange={(e) => {
-                      const next = e.target.value;
-                      setUsername(next);
+                      setUsername(e.target.value);
                       setLoginDoneBoost(false);
                       if (error) setError(null);
-                      if (!isReservedAdminUsername(next) && password && !/^\d*$/.test(password)) {
-                        setPassword(sanitizeSixDigitPassword(password));
-                      }
                     }}
                     className={auroraInputLogin}
                   />
                 </div>
 
-                {/* Mật khẩu (tự động hỗ trợ mật khẩu quản trị viên khi nhập tài khoản Admin) */}
+                {/* Mật khẩu */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-login-pw" className="font-semibold text-[#1B0B66]">
@@ -683,14 +783,12 @@ export default function AuthPortal({
                     <input
                       id="auth-login-pw"
                       type={showPassword ? 'text' : 'password'}
-                      inputMode={isAdminLoginInput ? 'text' : 'numeric'}
-                      maxLength={isAdminLoginInput ? 128 : 6}
+                      maxLength={128}
                       autoComplete="current-password"
+                      placeholder="Tối thiểu 6 ký tự"
                       value={password}
                       onChange={(e) => handlePasswordChange(e.target.value)}
-                      className={`${auroraInputLogin} pr-[72px] ${
-                        !isAdminLoginInput && password ? 'tracking-[0.18em] tabular-nums' : ''
-                      }`}
+                      className={`${auroraInputLogin} pr-[72px]`}
                     />
                     <button
                       type="button"
@@ -705,7 +803,11 @@ export default function AuthPortal({
 
               <button
                 type="button"
-                onClick={() => setForgotOpen(true)}
+                onClick={() => {
+                  setForgotEmail(isValidEmail(username) ? normalizeUsername(username) : '');
+                  setForgotResult(null);
+                  setForgotOpen(true);
+                }}
                 className="flex h-[44px] self-end items-center text-[14px] font-semibold text-[#B8124F] transition-colors hover:text-[#7D0A35] focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[#1F6FE5]"
               >
                 Quên mật khẩu?
@@ -771,17 +873,17 @@ export default function AuthPortal({
                   />
                 </div>
 
-                {/* Tên tài khoản */}
+                {/* Email hoặc tên tài khoản */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-reg-user" className="font-semibold text-[#1B0B66]">
-                      Tên tài khoản
+                      Email hoặc tên tài khoản
                     </label>
                     <span role="alert" className="font-semibold text-[#B8124F]">
                       {registerTried && !registerChecks.user
                         ? isReservedAdminUsername(username)
                           ? 'Tên đã được sử dụng'
-                          : 'Cần 4–32 chữ không dấu, số'
+                          : 'Nhập email hợp lệ hoặc 4–32 ký tự'
                         : ''}
                     </span>
                   </div>
@@ -791,6 +893,7 @@ export default function AuthPortal({
                     autoComplete="username"
                     autoCapitalize="none"
                     spellCheck={false}
+                    placeholder="email@domain.com hoặc tên tài khoản"
                     value={username}
                     onChange={(e) => {
                       setUsername(e.target.value.toLowerCase());
@@ -804,10 +907,10 @@ export default function AuthPortal({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-reg-phone" className="font-semibold text-[#1B0B66]">
-                      Số điện thoại
+                      Số điện thoại (Tùy chọn)
                     </label>
                     <span role="alert" className="font-semibold text-[#B8124F]">
-                      {registerTried && !registerChecks.phone ? 'Cần đủ 10 số' : ''}
+                      {registerTried && !registerChecks.phone ? 'Cần 9–12 chữ số' : ''}
                     </span>
                   </div>
                   <input
@@ -831,24 +934,22 @@ export default function AuthPortal({
                       Mật khẩu
                     </label>
                     <span role="alert" className="font-semibold text-[#B8124F]">
-                      {registerTried && !registerChecks.pw ? 'Cần đủ 6 chữ số' : ''}
+                      {registerTried && !registerChecks.pw ? 'Cần ít nhất 6 ký tự' : ''}
                     </span>
                   </div>
                   <div className="relative">
                     <input
                       id="auth-reg-pw"
                       type={showPassword ? 'text' : 'password'}
-                      inputMode="numeric"
-                      maxLength={6}
+                      maxLength={128}
                       autoComplete="new-password"
+                      placeholder="Tối thiểu 6 ký tự"
                       value={password}
                       onChange={(e) => {
-                        setPassword(sanitizeSixDigitPassword(e.target.value));
+                        setPassword(e.target.value.slice(0, 128));
                         if (error) setError(null);
                       }}
-                      className={`${auroraInputRegister} pr-[72px] ${
-                        password ? 'tracking-[0.18em] tabular-nums' : ''
-                      }`}
+                      className={`${auroraInputRegister} pr-[72px]`}
                     />
                     <button
                       type="button"
@@ -860,7 +961,7 @@ export default function AuthPortal({
                   </div>
                 </div>
 
-                {/* Nhập lại mật khẩu 6 số */}
+                {/* Nhập lại mật khẩu */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-reg-pw2" className="font-semibold text-[#1B0B66]">
@@ -874,17 +975,15 @@ export default function AuthPortal({
                     <input
                       id="auth-reg-pw2"
                       type={showConfirmPassword ? 'text' : 'password'}
-                      inputMode="numeric"
-                      maxLength={6}
+                      maxLength={128}
                       autoComplete="new-password"
+                      placeholder="Nhập lại mật khẩu"
                       value={confirmPassword}
                       onChange={(e) => {
-                        setConfirmPassword(sanitizeSixDigitPassword(e.target.value));
+                        setConfirmPassword(e.target.value.slice(0, 128));
                         if (error) setError(null);
                       }}
-                      className={`${auroraInputRegister} pr-[72px] ${
-                        confirmPassword ? 'tracking-[0.18em] tabular-nums' : ''
-                      }`}
+                      className={`${auroraInputRegister} pr-[72px]`}
                     />
                     <button
                       type="button"
@@ -896,11 +995,11 @@ export default function AuthPortal({
                   </div>
                 </div>
 
-                {/* Mã giới thiệu (bắt buộc: V-ECU) */}
+                {/* Mã giới thiệu */}
                 <div className="flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[14px] leading-5">
                     <label htmlFor="auth-reg-ref" className="font-semibold text-[#1B0B66]">
-                      Mã giới thiệu{referralConfig && !referralConfig.required ? ' (Tùy chọn)' : ''}
+                      Mã giới thiệu{!referralConfig?.required ? ' (Tùy chọn)' : ''}
                     </label>
                     <span role="alert" className="font-semibold text-[#B8124F]">
                       {registerTried && !registerChecks.ref
@@ -916,7 +1015,7 @@ export default function AuthPortal({
                     autoComplete="off"
                     autoCapitalize="characters"
                     spellCheck={false}
-                    required={referralConfig ? referralConfig.required : true}
+                    required={Boolean(referralConfig?.required)}
                     value={referralCode}
                     onChange={(e) => {
                       setReferralCode(e.target.value.toUpperCase());
@@ -1044,12 +1143,12 @@ export default function AuthPortal({
         </div>
       )}
 
-      {/* Hộp thoại hỗ trợ Quên mật khẩu */}
+      {/* Hộp thoại Quên mật khẩu (gửi email Supabase Auth + hỗ trợ CSKH 24/7) */}
       {forgotOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Hỗ trợ khôi phục mật khẩu"
+          aria-label="Khôi phục mật khẩu"
           onClick={() => setForgotOpen(false)}
           className="fixed inset-0 z-[110] flex items-end justify-center bg-[#1B0B66]/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
         >
@@ -1060,10 +1159,10 @@ export default function AuthPortal({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="font-aurora-display text-[19px] font-extrabold tracking-tight text-[#1B0B66]">
-                  Hỗ trợ khôi phục mật khẩu
+                  Khôi phục mật khẩu
                 </h3>
                 <p className="mt-1 text-[13px] text-[#6A618F]">
-                  Bảo vệ an toàn tài khoản hội viên VinClub
+                  Nhập email đã đăng ký để nhận liên kết đặt lại mật khẩu từ hệ thống
                 </p>
               </div>
               <button
@@ -1076,14 +1175,55 @@ export default function AuthPortal({
               </button>
             </div>
 
-            <p className="mt-4 text-[14px] leading-relaxed text-[#2A1458]">
-              Để đảm bảo an toàn số dư và thông tin hội viên, vui lòng liên hệ trực tiếp bộ phận{' '}
-              <strong className="font-bold text-[#1B0B66]">CSKH VinClub 24/7</strong> để xác minh
-              chủ sở hữu và cấp lại mật khẩu 6 số
-              {username.trim() ? ` cho tài khoản "${normalizeUsername(username)}"` : ''}.
-            </p>
+            {onResetPassword && (
+              <form onSubmit={handleForgotSubmit} noValidate className="mt-4 space-y-3">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="auth-forgot-email" className="text-[13.5px] font-semibold text-[#1B0B66]">
+                    Email tài khoản
+                  </label>
+                  <input
+                    id="auth-forgot-email"
+                    type="email"
+                    autoComplete="email"
+                    placeholder="email@domain.com"
+                    value={forgotEmail}
+                    onChange={(e) => {
+                      setForgotEmail(e.target.value);
+                      if (forgotResult) setForgotResult(null);
+                    }}
+                    className={auroraInputRegister}
+                  />
+                </div>
 
-            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
+                {forgotResult && (
+                  <div
+                    role={forgotResult.ok ? 'status' : 'alert'}
+                    className={`rounded-[12px] px-3 py-2 text-[13px] font-medium ${
+                      forgotResult.ok
+                        ? 'border border-[#B7E4C7] bg-[#F2FBF5] text-[#1B5E20]'
+                        : 'border border-[#F5B4CA] bg-[#FFF5F8] text-[#B8124F]'
+                    }`}
+                  >
+                    {forgotResult.text}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={forgotBusy}
+                  className="flex h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#D81B60] px-4 text-[14.5px] font-bold text-white transition hover:bg-[#c21655] disabled:opacity-65"
+                >
+                  {forgotBusy ? (
+                    <Loader2 size={17} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Mail size={17} aria-hidden="true" />
+                  )}
+                  <span>{forgotBusy ? 'Đang gửi liên kết...' : 'Gửi liên kết đặt lại mật khẩu'}</span>
+                </button>
+              </form>
+            )}
+
+            <div className="mt-4 flex flex-col gap-2.5 border-t border-[#EFEAFF] pt-4 sm:flex-row">
               {onOpenSupport && (
                 <button
                   type="button"
@@ -1092,24 +1232,113 @@ export default function AuthPortal({
                     setForgotOpen(false);
                     onOpenSupport(
                       target
-                        ? `Xin chào CSKH, tôi cần hỗ trợ khôi phục mật khẩu 6 số cho tài khoản "${target}".`
-                        : 'Xin chào CSKH, tôi cần hỗ trợ khôi phục mật khẩu đăng nhập 6 số tài khoản VinClub.',
+                        ? `Xin chào CSKH, tôi cần hỗ trợ khôi phục mật khẩu cho tài khoản "${target}".`
+                        : 'Xin chào CSKH, tôi cần hỗ trợ khôi phục mật khẩu đăng nhập tài khoản VinClub.',
                     );
                   }}
-                  className="flex h-[48px] flex-1 items-center justify-center gap-2 rounded-full bg-[#D81B60] px-4 text-[14.5px] font-bold text-white transition hover:bg-[#c21655]"
+                  className="flex h-[46px] flex-1 items-center justify-center gap-2 rounded-full border-2 border-[#C9BDF2] bg-[#FAF7FF] px-4 text-[14px] font-bold text-[#1B0B66] transition hover:bg-[#F1EAFE]"
                 >
-                  <Headset size={17} aria-hidden="true" />
-                  <span>Liên hệ CSKH ngay</span>
+                  <Headset size={16} aria-hidden="true" />
+                  <span>Liên hệ CSKH 24/7</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setForgotOpen(false)}
-                className="h-[48px] rounded-full border-2 border-[#C9BDF2] bg-white px-5 text-[14.5px] font-semibold text-[#1B0B66] transition hover:bg-[#FAF7FF]"
+                className="h-[46px] rounded-full border-2 border-[#C9BDF2] bg-white px-5 text-[14px] font-semibold text-[#1B0B66] transition hover:bg-[#FAF7FF]"
               >
                 Đóng
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hộp thoại đặt mật khẩu mới sau khi mở liên kết khôi phục từ email */}
+      {isPasswordRecovery && onCompletePasswordRecovery && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Đặt mật khẩu mới"
+          className="fixed inset-0 z-[120] flex items-end justify-center bg-[#1B0B66]/55 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+        >
+          <div className="animate-rise w-full rounded-t-[28px] bg-white p-6 text-[#1B0B66] shadow-2xl sm:max-w-md sm:rounded-[28px]">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-aurora-display text-[19px] font-extrabold tracking-tight text-[#1B0B66]">
+                  Đặt lại mật khẩu mới
+                </h3>
+                <p className="mt-1 text-[13px] text-[#6A618F]">
+                  Nhập mật khẩu mới cho tài khoản VinClub của bạn
+                </p>
+              </div>
+              {onDismissPasswordRecovery && (
+                <button
+                  type="button"
+                  aria-label="Đóng"
+                  onClick={onDismissPasswordRecovery}
+                  className="-mr-1 grid size-11 shrink-0 place-items-center rounded-full text-[#6A618F] hover:bg-[#F5F0FF] hover:text-[#1B0B66]"
+                >
+                  <X size={19} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+
+            <form onSubmit={handleRecoverySubmit} noValidate className="mt-4 space-y-3">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="auth-rec-pw" className="text-[13.5px] font-semibold text-[#1B0B66]">
+                  Mật khẩu mới
+                </label>
+                <input
+                  id="auth-rec-pw"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Tối thiểu 6 ký tự"
+                  value={recoveryPassword}
+                  onChange={(e) => {
+                    setRecoveryPassword(e.target.value);
+                    if (recoveryError) setRecoveryError(null);
+                  }}
+                  className={auroraInputRegister}
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="auth-rec-pw2" className="text-[13.5px] font-semibold text-[#1B0B66]">
+                  Nhập lại mật khẩu mới
+                </label>
+                <input
+                  id="auth-rec-pw2"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Xác nhận mật khẩu mới"
+                  value={recoveryConfirm}
+                  onChange={(e) => {
+                    setRecoveryConfirm(e.target.value);
+                    if (recoveryError) setRecoveryError(null);
+                  }}
+                  className={auroraInputRegister}
+                />
+              </div>
+
+              {recoveryError && (
+                <div
+                  role="alert"
+                  className="rounded-[12px] border border-[#F5B4CA] bg-[#FFF5F8] px-3 py-2 text-[13px] font-medium text-[#B8124F]"
+                >
+                  {recoveryError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={recoveryBusy}
+                className="flex h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#D81B60] px-4 text-[14.5px] font-bold text-white transition hover:bg-[#c21655] disabled:opacity-65"
+              >
+                {recoveryBusy && <Loader2 size={17} className="animate-spin" aria-hidden="true" />}
+                <span>{recoveryBusy ? 'Đang cập nhật...' : 'Lưu mật khẩu mới'}</span>
+              </button>
+            </form>
           </div>
         </div>
       )}

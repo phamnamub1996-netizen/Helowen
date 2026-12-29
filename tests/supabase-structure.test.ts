@@ -23,6 +23,8 @@ const EXPECTED_TABLES = [
   'admin_audit_logs',
   'project_statuses',
   'push_subscriptions',
+  'memberships',
+  'privileges',
 ] as const;
 
 const EXPECTED_FUNCTIONS = [
@@ -49,17 +51,24 @@ test('Supabase CLI layout files and archived legacy folder exist', () => {
     'supabase/migrations/20260101000005_storage_buckets_rls.sql',
     'supabase/migrations/20260101000006_wheel_and_contract_rpcs.sql',
     'supabase/migrations/20260101000007_wallet_gift_withdraw_rpcs.sql',
+    'supabase/migrations/20260101000008_auth_trigger_memberships_privileges.sql',
+    'supabase/sql/supabase_sql_editor_bootstrap.sql',
     'supabase/functions/deno.json',
     'supabase/functions/_shared/cors.ts',
     'supabase/functions/_shared/auth.ts',
     'src/lib/supabase.ts',
     'src/lib/supabaseAuth.ts',
     'src/lib/supabaseData.ts',
+    'src/db/index.ts',
+    'src/db/drizzle.config.ts',
+    'src/db/migrate.ts',
+    'src/db/runSupabaseMigrations.ts',
     'legacy/firebase-node/server.mjs',
     'legacy/firebase-node/firestore.rules',
     'docs/ARCHITECTURE.md',
     'docs/SUPABASE_DEPLOY.md',
     '.github/workflows/supabase-ci.yml',
+    '.github/workflows/deploy-supabase-functions.yml',
   ];
 
   for (const fn of EXPECTED_FUNCTIONS) {
@@ -115,7 +124,7 @@ test('SQL migrations are numbered in order and cover all 17 tables with RLS enab
   }
 });
 
-test('No hardcoded SERVICE_ROLE_KEY or JWT secrets in active source or supabase files', () => {
+test('No hardcoded SERVICE_ROLE_KEY, publishable keys, password hashes, or JWT secrets in active source or supabase files', () => {
   const targets = [
     'supabase/functions/_shared/auth.ts',
     'supabase/functions/_shared/cors.ts',
@@ -123,10 +132,18 @@ test('No hardcoded SERVICE_ROLE_KEY or JWT secrets in active source or supabase 
     'src/lib/supabase.ts',
     'src/lib/supabaseAuth.ts',
     'src/lib/supabaseData.ts',
+    'src/lib/passwordAuth.ts',
     'src/lib/serverOpsApi.ts',
     'src/lib/cloudSearchApi.ts',
     'src/lib/pwaPush.ts',
     'src/firebase.ts',
+    'src/db/index.ts',
+    'src/db/drizzle.config.ts',
+    'src/db/migrate.ts',
+    'src/db/runSupabaseMigrations.ts',
+    'README.md',
+    'docs/SUPABASE_DEPLOY.md',
+    '.github/workflows/deploy-supabase-functions.yml',
   ];
 
   for (const rel of targets) {
@@ -137,23 +154,39 @@ test('No hardcoded SERVICE_ROLE_KEY or JWT secrets in active source or supabase 
       `Potential hardcoded JWT detected in ${rel}`,
     );
     assert.equal(
+      /sb_publishable_[A-Za-z0-9_-]{10,}/.test(content),
+      false,
+      `Potential hardcoded Supabase publishable key detected in ${rel}`,
+    );
+    assert.equal(
       /SERVICE_ROLE_KEY\s*=\s*['"][^'"]{8,}['"]/.test(content),
       false,
       `Potential hardcoded SERVICE_ROLE_KEY detected in ${rel}`,
+    );
+    assert.equal(
+      /postgresql:\/\/[^:\s]+:[^@\s<]{3,}@/.test(content),
+      false,
+      `Potential hardcoded PostgreSQL password URI detected in ${rel}`,
+    );
+    assert.equal(
+      /ADMIN_CREDENTIAL_HASH/.test(content),
+      false,
+      `Hardcoded ADMIN_CREDENTIAL_HASH must not exist in ${rel}`,
     );
   }
 });
 
 test('.gitignore and .env.example follow Supabase & GitHub standards', () => {
   const gitignore = readText('.gitignore');
-  for (const pattern of ['node_modules', '.env', 'supabase/.temp', 'dist']) {
+  for (const pattern of ['node_modules', '.env', '.env.local', 'supabase/.temp', 'dist']) {
     assert.ok(gitignore.includes(pattern), `.gitignore missing pattern: ${pattern}`);
   }
 
   const envExample = readText('.env.example');
   for (const key of [
     'VITE_SUPABASE_URL=',
-    'VITE_SUPABASE_ANON_KEY=',
+    'VITE_SUPABASE_PUBLISHABLE_KEY=',
+    'DATABASE_URL=',
     'SUPABASE_URL=',
     'SUPABASE_ANON_KEY=',
     'SUPABASE_SERVICE_ROLE_KEY=',
@@ -164,10 +197,36 @@ test('.gitignore and .env.example follow Supabase & GitHub standards', () => {
     assert.ok(envExample.includes(key), `.env.example missing placeholder: ${key}`);
   }
   assert.equal(
-    /VITE_SUPABASE_SERVICE_ROLE_KEY/i.test(envExample),
+    /VITE_SUPABASE_SERVICE_ROLE_KEY|VITE_DATABASE_URL|VITE_SUPABASE_ANON_KEY|NEXT_PUBLIC_SUPABASE_|VITE_FIREBASE_/i.test(
+      envExample,
+    ),
     false,
-    'SERVICE_ROLE_KEY must never be exposed with VITE_ prefix',
+    '.env.example must not expose SERVICE_ROLE_KEY/DATABASE_URL with VITE_ prefix or legacy Firebase/SSR vars',
   );
+  assert.equal(
+    /sb_publishable_[A-Za-z0-9_-]{10,}|postgresql:\/\/[^:\s]+:[^@\s<]{3,}@/.test(envExample),
+    false,
+    '.env.example must not contain real publishable keys or PostgreSQL passwords',
+  );
+  const appEntry = readText('src/App.jsx');
+  assert.equal(
+    /DATABASE_URL|src\/db\//.test(appEntry),
+    false,
+    'Frontend App.jsx must never reference server-only DATABASE_URL or src/db/',
+  );
+
+  const deployWorkflow = readText('.github/workflows/deploy-supabase-functions.yml');
+  assert.ok(
+    deployWorkflow.includes('SUPABASE_ACCESS_TOKEN') &&
+      deployWorkflow.includes('SUPABASE_PROJECT_REF'),
+    'Edge Function deploy workflow must read SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF from secrets',
+  );
+  for (const fn of EXPECTED_FUNCTIONS) {
+    assert.ok(
+      deployWorkflow.includes(fn),
+      `Edge Function deploy workflow missing function: ${fn}`,
+    );
+  }
 });
 
 test('Confirmed business invariants & Supabase SSOT rules remain intact', () => {

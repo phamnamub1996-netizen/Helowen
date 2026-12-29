@@ -58,14 +58,12 @@ const emptyDocSnap = (ref: DocRefLike): DocSnapshotLike<DocumentData> => ({
   data: () => undefined,
 });
 const getDoc = async (ref: DocRefLike): Promise<DocSnapshotLike<DocumentData>> => emptyDocSnap(ref);
-const getDocFromServer = async (ref: DocRefLike): Promise<DocSnapshotLike<DocumentData>> => emptyDocSnap(ref);
 const getDocs = async (_q: Query<DocumentData>): Promise<{ empty: boolean; docs: QueryDocumentSnapshot<DocumentData>[] }> => ({
   empty: true,
   docs: [],
 });
 const setDoc = async (_ref: DocRefLike, _data: Record<string, unknown>, _opts?: unknown): Promise<void> => undefined;
 const updateDoc = async (_ref: DocRefLike, _data: Record<string, unknown>): Promise<void> => undefined;
-const deleteDoc = async (_ref: DocRefLike): Promise<void> => undefined;
 const writeBatch = (_db: unknown) => ({
   set: (_ref: DocRefLike, _data: Record<string, unknown>, _opts?: unknown) => undefined,
   update: (_ref: DocRefLike, _data: Record<string, unknown>) => undefined,
@@ -85,8 +83,10 @@ import {
 import {
   appendSignedContractIdsSelf,
   createInvestmentContractAtomic,
+  ensureMemberProfileSelf,
   redeemGiftAtomic,
   updateMyPresence,
+  updateMyProfileSelf,
   withdrawRequestAtomic,
 } from './supabaseData';
 
@@ -440,16 +440,6 @@ export function isUserCurrentlyOnline(
 
 const inFlightEnsureProfile = new Map<string, Promise<boolean>>();
 
-function isPermissionDeniedError(error: unknown): boolean {
-  const code = (error as { code?: string })?.code ?? '';
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    code === 'permission-denied' ||
-    message.includes('PERMISSION_DENIED') ||
-    message.toLowerCase().includes('missing or insufficient permissions')
-  );
-}
-
 export async function ensureFirebaseUserProfile(params: {
   uid: string;
   displayName: string | null;
@@ -460,122 +450,38 @@ export async function ensureFirebaseUserProfile(params: {
   phone?: string;
   referralCode?: string;
 }): Promise<boolean> {
+  if (!getSupabaseClient()) return false;
   const existingTask = inFlightEnsureProfile.get(params.uid);
   if (existingTask) {
     return existingTask;
   }
 
   const task = (async (): Promise<boolean> => {
-    const path = `users/${params.uid}`;
-    const ref = doc(db, 'users', params.uid);
-    try {
-      // Kiểm tra trực tiếp từ máy chủ để tránh đọc cache âm tính cũ khiến setDoc biến thành update trái phép
-      try {
-        const serverSnap = await getDocFromServer(ref);
-        if (serverSnap.exists()) {
-          return false;
-        }
-      } catch (readErr) {
-        const code = (readErr as { code?: string })?.code ?? '';
-        const msg = readErr instanceof Error ? readErr.message.toLowerCase() : '';
-        if (code === 'unavailable' || msg.includes('offline') || msg.includes('network')) {
-          return false;
-        }
-        const cachedSnap = await getDoc(ref);
-        if (cachedSnap.exists()) {
-          return false;
-        }
-      }
+    const rawEmail = clampStr(params.email ?? '', 160);
+    const isSyntheticMemberEmail = rawEmail.toLowerCase().endsWith('@member.vinclub.app');
+    const derivedUsername = isSyntheticMemberEmail
+      ? rawEmail.slice(0, -'@member.vinclub.app'.length)
+      : rawEmail;
+    const cleanUsername = clampStr(
+      params.username?.trim() || derivedUsername || params.uid,
+      120,
+      params.uid,
+    );
+    const cleanPhone = clampStr((params.phone ?? '').replace(/\s+/g, ''), 24);
+    const cleanReferral = clampStr(params.referralCode?.trim() ?? '', 40);
+    const fullName = clampStr(
+      (params.displayName?.trim() || cleanUsername || 'HỘI VIÊN VINCLUB').toUpperCase(),
+      120,
+      'HỘI VIÊN VINCLUB',
+    );
 
-      const rawEmail = clampStr(params.email ?? '', 160);
-      const isSyntheticMemberEmail = rawEmail.toLowerCase().endsWith('@member.vinclub.app');
-      const derivedUsername = isSyntheticMemberEmail
-        ? rawEmail.slice(0, -'@member.vinclub.app'.length)
-        : rawEmail;
-      const cleanUsername = clampStr(
-        params.username?.trim() || derivedUsername || params.uid,
-        120,
-        params.uid,
-      );
-      const storedEmail = isSyntheticMemberEmail ? '' : rawEmail;
-      const cleanPhone = clampStr((params.phone ?? '').replace(/\s+/g, ''), 24);
-      const cleanReferral = clampStr(params.referralCode?.trim() ?? '', 40);
-      const fullName = clampStr(
-        (params.displayName?.trim() || cleanUsername || 'HỘI VIÊN VINCLUB').toUpperCase(),
-        120,
-        'HỘI VIÊN VINCLUB',
-      );
-      const memberCode = sanitizeId(`VC-${params.uid.slice(0, 8).toUpperCase()}`, 'VC-USER').slice(0, 32);
-      const registeredAt = clampStr(params.registeredAt, 40) || new Date().toISOString().slice(0, 10);
-
-      const corePayload: Record<string, unknown> = {
-        uid: params.uid,
-        fullName,
-        username: cleanUsername,
-        email: storedEmail,
-        phone: cleanPhone,
-        memberCode,
-        registeredAt,
-        points: 0,
-        info: sanitizePersonalInfo({ email: storedEmail, phone: cleanPhone }),
-        infoLocked: false,
-        hasWithdrawPin: false,
-        kycStatus: 'unverified',
-        cards: [],
-        vouchers: [],
-        signedContractIds: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-
-      const fullPayload: Record<string, unknown> = {
-        ...corePayload,
-        referralCode: cleanReferral,
-        avatarUrl: sanitizeAvatarUrl(params.photoURL),
-        tier: 'member',
-        availableBalance: 0,
-        lockedProjectBalance: 0,
-        totalProfitAccumulated: 0,
-        lastInterestDate: null,
-        dailyInterestEnabled: false,
-      };
-
-      try {
-        await setDoc(ref, fullPayload);
-        return true;
-      } catch (firstErr) {
-        if (!isPermissionDeniedError(firstErr)) {
-          throw firstErr;
-        }
-        // Kiểm tra lại trên máy chủ phòng trường hợp tab/luồng khác vừa tạo hồ sơ song song
-        try {
-          const recheckSnap = await getDocFromServer(ref);
-          if (recheckSnap.exists()) {
-            return false;
-          }
-        } catch {
-          // Tiếp tục thử payload cốt lõi nếu máy chủ không phản hồi
-        }
-        try {
-          await setDoc(ref, corePayload);
-          return true;
-        } catch (secondErr) {
-          if (isPermissionDeniedError(secondErr)) {
-            try {
-              const finalSnap = await getDocFromServer(ref);
-              if (finalSnap.exists()) {
-                return false;
-              }
-            } catch {
-              // Bỏ qua và ném lỗi chuẩn bên dưới
-            }
-          }
-          throw secondErr;
-        }
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
+    return ensureMemberProfileSelf({
+      displayName: fullName,
+      username: cleanUsername,
+      phone: cleanPhone || null,
+      referralCode: cleanReferral || null,
+      avatarUrl: sanitizeAvatarUrl(params.photoURL),
+    });
   })();
 
   inFlightEnsureProfile.set(params.uid, task);
@@ -597,7 +503,7 @@ export async function checkIsAdminDoc(_uid: string): Promise<boolean> {
   }
 }
 
-/** Action A: Owner profile, cards, withdrawPinHash, KYC submission, signedContractIds update (never mixes `points`) */
+/** Action A: Owner profile, cards, withdrawPinHash, KYC submission, signedContractIds update via Supabase RPC */
 export async function syncUserProfileFields(
   uid: string,
   patch: Partial<{
@@ -617,23 +523,37 @@ export async function syncUserProfileFields(
     signedContractIds: string[];
   }>,
 ): Promise<void> {
+  if (!getSupabaseClient()) return;
   const path = `users/${uid}`;
-  const payload: Record<string, unknown> = {
-    updatedAt: serverTimestamp(),
-  };
-  if (patch.fullName !== undefined) payload.fullName = clampStr(patch.fullName, 120, 'HỘI VIÊN VINCLUB');
-  if (patch.phone !== undefined) payload.phone = clampStr(patch.phone, 24);
-  if (patch.avatarUrl !== undefined) payload.avatarUrl = sanitizeAvatarUrl(patch.avatarUrl);
-  if (patch.info !== undefined) payload.info = sanitizePersonalInfo(patch.info);
-  if (patch.infoLocked !== undefined) payload.infoLocked = Boolean(patch.infoLocked);
-  if (patch.hasWithdrawPin !== undefined) payload.hasWithdrawPin = Boolean(patch.hasWithdrawPin);
+  const rpcPatch: Parameters<typeof updateMyProfileSelf>[0] = {};
+
+  if (patch.fullName !== undefined) {
+    rpcPatch.displayName = clampStr(patch.fullName, 120, 'HỘI VIÊN VINCLUB');
+  }
+  if (patch.phone !== undefined) {
+    rpcPatch.phone = clampStr(patch.phone, 24);
+  }
+  if (patch.avatarUrl !== undefined) {
+    rpcPatch.avatarUrl = sanitizeAvatarUrl(patch.avatarUrl);
+  }
+  if (patch.info !== undefined) {
+    rpcPatch.info = sanitizePersonalInfo(patch.info) as unknown as Record<string, unknown>;
+  }
+  if (patch.infoLocked !== undefined) {
+    rpcPatch.infoLocked = Boolean(patch.infoLocked);
+  }
+  if (patch.hasWithdrawPin !== undefined) {
+    rpcPatch.hasWithdrawPin = Boolean(patch.hasWithdrawPin);
+  }
   if (patch.withdrawPinHash !== undefined) {
-    payload.withdrawPinHash =
+    rpcPatch.withdrawPinHash =
       patch.withdrawPinHash === null ? null : clampStr(patch.withdrawPinHash, 128);
   }
-  if (patch.kycStatus !== undefined) payload.kycStatus = patch.kycStatus;
+  if (patch.kycStatus === 'pending' || patch.kycStatus === 'unverified') {
+    rpcPatch.kycStatus = patch.kycStatus;
+  }
   if (patch.kycFrontImage !== undefined) {
-    payload.kycFrontImage =
+    rpcPatch.kycFrontPath =
       patch.kycFrontImage === null
         ? null
         : isSafeDisplayImage(patch.kycFrontImage, 260_000)
@@ -641,28 +561,22 @@ export async function syncUserProfileFields(
           : null;
   }
   if (patch.kycBackImage !== undefined) {
-    payload.kycBackImage =
+    rpcPatch.kycBackPath =
       patch.kycBackImage === null
         ? null
         : isSafeDisplayImage(patch.kycBackImage, 260_000)
           ? patch.kycBackImage.trim()
           : null;
   }
-  if (patch.kycSubmittedAt !== undefined) {
-    payload.kycSubmittedAt =
-      patch.kycSubmittedAt === null ? null : Math.max(0, Math.round(patch.kycSubmittedAt));
+  if (patch.cards !== undefined) {
+    rpcPatch.cards = sanitizeCards(patch.cards);
   }
-  if (patch.kycRejectReason !== undefined) {
-    payload.kycRejectReason =
-      patch.kycRejectReason === null ? null : clampStr(patch.kycRejectReason, 300);
-  }
-  if (patch.cards !== undefined) payload.cards = sanitizeCards(patch.cards);
   if (patch.signedContractIds !== undefined) {
-    payload.signedContractIds = sanitizeSignedContractIds(patch.signedContractIds);
+    rpcPatch.signedContractIds = sanitizeSignedContractIds(patch.signedContractIds);
   }
 
   try {
-    await updateDoc(doc(db, 'users', uid), payload);
+    await updateMyProfileSelf(rpcPatch);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

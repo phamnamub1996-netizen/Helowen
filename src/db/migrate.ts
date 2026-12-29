@@ -1,10 +1,14 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import fs from 'node:fs';
 import pg from 'pg';
 
+dotenv.config({ path: '.env.local' });
+dotenv.config();
+
 /**
- * Migration idempotent cho toàn bộ 8 bảng PostgreSQL / Cloud SQL tương ứng src/db/schema.ts.
- * Ưu tiên dùng SQL_ADMIN_USER / SQL_ADMIN_PASSWORD (hoặc SQL_USER / DATABASE_URL) và có thể chạy lại an toàn nhiều lần.
+ * Migration idempotent cho 8 bảng PostgreSQL cốt lõi tương ứng src/db/schema.ts.
+ * Đọc DATABASE_URL (hoặc SUPABASE_DB_URL / SQL_*) từ .env.local / biến môi trường server.
+ * Để chạy đủ 8 file Supabase SQL migrations (19 bảng + RLS + RPCs), dùng `supabase db push` hoặc `npm run db:migrate:supabase`.
  */
 const IDEMPOTENT_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -237,6 +241,49 @@ const SCHEMA_REQUIREMENTS: Record<string, readonly string[]> = {
 };
 
 function resolveMigrationPoolConfig(): { mode: string; config: pg.PoolConfig } | null {
+  const databaseUrl = (process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '').trim();
+  if (databaseUrl) {
+    let hostname = '';
+    let sslModeParam = '';
+    try {
+      const parsed = new URL(databaseUrl);
+      hostname = parsed.hostname.toLowerCase();
+      sslModeParam = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+    } catch {
+      // Giữ nguyên để pg xử lý
+    }
+    const envSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
+    const isSupabase = hostname.endsWith('.supabase.co') || hostname.endsWith('.supabase.com');
+    const disableSsl =
+      envSsl === 'false' || envSsl === '0' || envSsl === 'disable' || sslModeParam === 'disable';
+    const enableSsl =
+      !disableSsl &&
+      (envSsl === 'true' ||
+        envSsl === '1' ||
+        envSsl === 'require' ||
+        sslModeParam === 'require' ||
+        sslModeParam === 'verify-ca' ||
+        sslModeParam === 'verify-full' ||
+        isSupabase);
+    const caInline = (process.env.SQL_SSL_CA || '').trim();
+    const caFile = (process.env.PGSSLROOTCERT || '').trim();
+    const ca = caInline
+      ? caInline.replace(/\\n/g, '\n')
+      : caFile && fs.existsSync(caFile)
+        ? fs.readFileSync(caFile, 'utf8')
+        : undefined;
+    const ssl = enableSsl
+      ? {
+          rejectUnauthorized: process.env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false',
+          ...(ca ? { ca } : {}),
+        }
+      : false;
+    return {
+      mode: isSupabase ? 'supabase-database-url' : 'database-url',
+      config: { connectionString: databaseUrl, ssl, connectionTimeoutMillis: 15000 },
+    };
+  }
+
   const rawHost = (process.env.SQL_HOST || '').trim();
   const instanceConn = (
     process.env.INSTANCE_CONNECTION_NAME ||
@@ -259,26 +306,15 @@ function resolveMigrationPoolConfig(): { mode: string; config: pg.PoolConfig } |
   if (host && user && database) {
     const isUnixSocket = host.startsWith('/');
     const envSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
+    const isSupabase =
+      host.toLowerCase().endsWith('.supabase.co') || host.toLowerCase().endsWith('.supabase.com');
     const ssl =
-      !isUnixSocket && (envSsl === 'true' || envSsl === '1' || envSsl === 'require')
+      !isUnixSocket && (envSsl === 'true' || envSsl === '1' || envSsl === 'require' || isSupabase)
         ? { rejectUnauthorized: process.env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false' }
         : false;
     return {
       mode: isUnixSocket ? 'unix-socket' : 'tcp',
       config: { host, port, user, password, database, ssl, connectionTimeoutMillis: 15000 },
-    };
-  }
-
-  const databaseUrl = (process.env.DATABASE_URL || '').trim();
-  if (databaseUrl) {
-    const envSsl = (process.env.SQL_SSL || '').trim().toLowerCase();
-    const ssl =
-      envSsl === 'true' || envSsl === '1' || envSsl === 'require'
-        ? { rejectUnauthorized: process.env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false' }
-        : false;
-    return {
-      mode: 'database-url',
-      config: { connectionString: databaseUrl, ssl, connectionTimeoutMillis: 15000 },
     };
   }
 
@@ -370,13 +406,13 @@ async function runIdempotentMigration() {
           `Migration requires SQL_ADMIN_USER/SQL_ADMIN_PASSWORD (42501). Missing schema parts: ${missing.join(', ')}`,
         );
       } catch {
-        console.error(`Idempotent Cloud SQL migration failed (42501): ${message}`);
+        console.error(`Idempotent PostgreSQL migration failed (42501): ${message}`);
       }
       process.exitCode = 1;
       return;
     }
 
-    console.error(`Idempotent Cloud SQL migration failed (${code}): ${message}`);
+    console.error(`Idempotent PostgreSQL migration failed (${code}): ${message}`);
     process.exitCode = 1;
   } finally {
     client.release();

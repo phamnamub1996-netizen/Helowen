@@ -5,20 +5,17 @@ import {
   Check,
   ChevronDown,
   Crown,
-  Eye,
-  Lock,
   Maximize2,
   MessageCircle,
   RefreshCw,
   RotateCw,
-  ShieldCheck,
   TrendingUp,
   Wallet,
   X,
 } from 'lucide-react';
 import { benefits } from '../data/account';
 import { features } from '../data/content.js';
-import { getTier, WING_PATH } from '../data/tiers.js';
+import { getTier } from '../data/tiers.js';
 import type { CardTier, Member } from '../types';
 import EcosystemMap from './EcosystemMap';
 import SubPage from './profile/SubPage';

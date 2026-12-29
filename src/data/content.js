@@ -2,13 +2,13 @@ import iconVinpearl from '../assets/icons/vinpearl.webp';
 import iconVinhomes from '../assets/icons/vinhomes.webp';
 import iconVinfast from '../assets/icons/vinfast.webp';
 
-// Tài khoản đang đăng nhập, dùng chung cho mọi trang.
+// Giá trị dự phòng trung tính khi chưa đăng nhập phiên Supabase Auth.
 export const member = {
-  name: 'NGUYỄN THÀNH NAM',
-  avatarUrl: null, // Có URL thì hiện ảnh, không có thì hiện chữ cái đầu của tên.
-  tier: 'member', // Tự động tính theo số dư VNĐ: Member / Gold / Platinum / Diamond
-  memberCode: 'VC-99885566',
-  points: 12_850_000, // Số dư VNĐ ban đầu
+  name: 'HỘI VIÊN VINCLUB',
+  avatarUrl: null,
+  tier: 'member',
+  memberCode: 'VC-MEMBER',
+  points: 0,
   unread: '0',
 };
 

@@ -9,7 +9,41 @@
 --     admin_audit_logs, project_statuses, push_subscriptions
 -- ============================================================================
 
--- 1. Cập nhật helper phân quyền ưu tiên Supabase Auth UUID + app_metadata.role
+-- 1. Mở rộng public.users (Supabase Auth UUID + legacy_firebase_uid + nghiệp vụ đầy đủ)
+--    Phải chạy TRƯỚC hàm SQL current_app_user_id() vì PostgreSQL kiểm tra cột ngay khi tạo hàm LANGUAGE sql.
+ALTER TABLE public.users
+  ADD COLUMN IF NOT EXISTS auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+  ADD COLUMN IF NOT EXISTS legacy_firebase_uid TEXT UNIQUE,
+  ADD COLUMN IF NOT EXISTS username TEXT,
+  ADD COLUMN IF NOT EXISTS referral_code TEXT,
+  ADD COLUMN IF NOT EXISTS avatar_url TEXT,
+  ADD COLUMN IF NOT EXISTS registered_at TEXT,
+  ADD COLUMN IF NOT EXISTS tier_locked_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS account_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS account_lock_reason TEXT,
+  ADD COLUMN IF NOT EXISTS withdraw_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS withdraw_lock_reason TEXT,
+  ADD COLUMN IF NOT EXISTS daily_interest_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS last_interest_date TEXT,
+  ADD COLUMN IF NOT EXISTS info JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS info_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS has_withdraw_pin BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS withdraw_pin_hash TEXT,
+  ADD COLUMN IF NOT EXISTS kyc_front_path TEXT,
+  ADD COLUMN IF NOT EXISTS kyc_back_path TEXT,
+  ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS kyc_reject_reason TEXT,
+  ADD COLUMN IF NOT EXISTS cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS vouchers JSONB NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS signed_contract_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS cskh_cleared_before_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+
+CREATE INDEX IF NOT EXISTS idx_users_auth_user_id ON public.users (auth_user_id);
+CREATE INDEX IF NOT EXISTS idx_users_daily_interest ON public.users (daily_interest_enabled, last_interest_date);
+
+-- 2. Cập nhật helper phân quyền ưu tiên Supabase Auth UUID + app_metadata.role
 CREATE OR REPLACE FUNCTION public.current_user_uid()
 RETURNS TEXT
 LANGUAGE sql
@@ -51,39 +85,6 @@ REVOKE EXECUTE ON FUNCTION public.current_app_user_id() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.current_user_uid() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.current_app_user_id() TO authenticated, service_role;
-
--- 2. Mở rộng public.users (Supabase Auth UUID + legacy_firebase_uid + nghiệp vụ đầy đủ)
-ALTER TABLE public.users
-  ADD COLUMN IF NOT EXISTS auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
-  ADD COLUMN IF NOT EXISTS legacy_firebase_uid TEXT UNIQUE,
-  ADD COLUMN IF NOT EXISTS username TEXT,
-  ADD COLUMN IF NOT EXISTS referral_code TEXT,
-  ADD COLUMN IF NOT EXISTS avatar_url TEXT,
-  ADD COLUMN IF NOT EXISTS registered_at TEXT,
-  ADD COLUMN IF NOT EXISTS tier_locked_by_admin BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS account_locked BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS account_lock_reason TEXT,
-  ADD COLUMN IF NOT EXISTS withdraw_locked BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS withdraw_lock_reason TEXT,
-  ADD COLUMN IF NOT EXISTS daily_interest_enabled BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS last_interest_date TEXT,
-  ADD COLUMN IF NOT EXISTS info JSONB NOT NULL DEFAULT '{}'::jsonb,
-  ADD COLUMN IF NOT EXISTS info_locked BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS has_withdraw_pin BOOLEAN NOT NULL DEFAULT FALSE,
-  ADD COLUMN IF NOT EXISTS withdraw_pin_hash TEXT,
-  ADD COLUMN IF NOT EXISTS kyc_front_path TEXT,
-  ADD COLUMN IF NOT EXISTS kyc_back_path TEXT,
-  ADD COLUMN IF NOT EXISTS kyc_submitted_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS kyc_approved_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS kyc_reject_reason TEXT,
-  ADD COLUMN IF NOT EXISTS cards JSONB NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN IF NOT EXISTS vouchers JSONB NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN IF NOT EXISTS signed_contract_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN IF NOT EXISTS cskh_cleared_before_ms BIGINT NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
-
-CREATE INDEX IF NOT EXISTS idx_users_auth_user_id ON public.users (auth_user_id);
-CREATE INDEX IF NOT EXISTS idx_users_daily_interest ON public.users (daily_interest_enabled, last_interest_date);
 
 -- 3. Chuẩn hóa CHECK brand trên public.investment_projects
 DO $$
