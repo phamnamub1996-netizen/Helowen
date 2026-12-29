@@ -1,14 +1,30 @@
 export type AppRouteMode = 'member' | 'admin';
 
-export const ADMIN_ROUTE_PATH = '/admin';
+function getRouteBasePrefix(): string {
+  const raw = typeof import.meta.env?.BASE_URL === 'string' ? import.meta.env.BASE_URL.trim() : '/';
+  if (!raw || raw === '/') return '';
+  return `/${raw.replace(/^\/+|\/+$/g, '')}`;
+}
+
+const ROUTE_BASE_PREFIX = getRouteBasePrefix();
+export const MEMBER_ROUTE_PATH = ROUTE_BASE_PREFIX ? `${ROUTE_BASE_PREFIX}/` : '/';
+export const ADMIN_ROUTE_PATH = `${ROUTE_BASE_PREFIX}/admin`;
 const ROUTE_CHANGE_EVENT = 'vinclub:route-change';
 const ADMIN_PREVIEW_MEMBER_KEY = 'vinclub.admin.preview_member.v1';
+
+function stripBasePrefix(pathname: string): string {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (ROUTE_BASE_PREFIX && (clean === ROUTE_BASE_PREFIX || clean.startsWith(`${ROUTE_BASE_PREFIX}/`))) {
+    return clean.slice(ROUTE_BASE_PREFIX.length) || '/';
+  }
+  return clean;
+}
 
 /** Kiểm tra URL hiện tại có đang ở trang Quản trị viên riêng biệt (/admin) hay không. */
 export function isAdminRoutePath(): boolean {
   if (typeof window === 'undefined') return false;
-  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
-  if (pathname === ADMIN_ROUTE_PATH || pathname.startsWith(`${ADMIN_ROUTE_PATH}/`)) {
+  const relPath = stripBasePrefix(window.location.pathname);
+  if (relPath === '/admin' || relPath.startsWith('/admin/')) {
     return true;
   }
   if (window.location.search.includes('admin=1') || window.location.hash === '#admin') {
@@ -47,12 +63,12 @@ export function navigateToAdminRoute(replace = false): void {
 
 export function navigateToMemberRoute(replace = false): void {
   if (typeof window === 'undefined') return;
-  const current = window.location.pathname.replace(/\/+$/, '') || '/';
-  if (current !== '/' || window.location.search || window.location.hash) {
+  const current = window.location.pathname;
+  if (current !== MEMBER_ROUTE_PATH || window.location.search || window.location.hash) {
     if (replace) {
-      window.history.replaceState(null, '', '/');
+      window.history.replaceState(null, '', MEMBER_ROUTE_PATH);
     } else {
-      window.history.pushState(null, '', '/');
+      window.history.pushState(null, '', MEMBER_ROUTE_PATH);
     }
   }
   window.dispatchEvent(new CustomEvent(ROUTE_CHANGE_EVENT));

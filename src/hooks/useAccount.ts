@@ -1638,6 +1638,327 @@ export function useAccount() {
     };
   }, [authReady, firebaseUser, commitShared]);
 
+  // Admin SSOT: tải toàn bộ danh sách hội viên, giao dịch, hợp đồng, lãi ngày, CSKH và nhật ký kiểm toán từ Supabase
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !isFirebaseAdmin) return undefined;
+    const supabase = getSupabaseClient();
+    if (!supabase) return undefined;
+
+    let cancelled = false;
+    const mapAdminTxStatus = (raw: unknown): PointEntry['status'] => {
+      if (raw === 'pending' || raw === 'reviewing') return 'pending';
+      if (raw === 'rejected' || raw === 'failed') return 'failed';
+      return 'completed';
+    };
+
+    const syncAdminFromSupabase = async () => {
+      try {
+        const [
+          { data: userRows, error: usersErr },
+          { data: txRows },
+          { data: contractRows },
+          { data: interestRows },
+          { data: cskhRows },
+          { data: auditRows },
+        ] = await Promise.all([
+          supabase
+            .from('users')
+            .select(
+              'id, uid, auth_user_id, email, username, display_name, member_code, phone, referral_code, avatar_url, registered_at, tier, tier_locked_by_admin, available_balance, locked_project_balance, total_profit_accumulated, kyc_status, kyc_front_path, kyc_back_path, kyc_submitted_at, kyc_approved_at, kyc_reject_reason, info, info_locked, has_withdraw_pin, withdraw_pin_hash, cards, vouchers, signed_contract_ids, account_locked, account_lock_reason, withdraw_locked, withdraw_lock_reason, daily_interest_enabled, last_interest_date, cskh_cleared_before_ms, is_online, last_active_at',
+            )
+            .order('created_at', { ascending: false })
+            .limit(200),
+          supabase
+            .from('transactions')
+            .select('id, user_id, tx_key, tx_code, kind, status, title, amount_vnd, channel, note, tx_date, tx_time, created_at')
+            .order('created_at', { ascending: false })
+            .limit(500),
+          supabase
+            .from('investment_contracts')
+            .select('id, user_id, contract_key, contract_code, reconciliation_code, brand, project_name, principal, expected_profit, profit_rate_str, duration_text, payment_method, status, signed_at, maturity_at, start_date, maturity_date, image, payment_terms, duration_minutes, reconciliation_status')
+            .order('signed_at', { ascending: false })
+            .limit(300),
+          supabase
+            .from('interest_logs')
+            .select('id, user_id, idempotency_key, payout_date, tier, base_balance, rate_percent, amount_vnd, status, triggered_by, scheduled_at, created_at')
+            .order('payout_date', { ascending: false })
+            .limit(300),
+          supabase
+            .from('cskh_messages')
+            .select('id, user_id, msg_key, sender_role, sender_name, body, attachment_paths, time_label, sent_at')
+            .order('sent_at', { ascending: true })
+            .limit(500),
+          supabase
+            .from('admin_audit_logs')
+            .select('id, audit_key, action, actor_email, target_uid_snapshot, target_label, summary, created_at')
+            .order('created_at', { ascending: false })
+            .limit(100),
+        ]);
+
+        if (cancelled || usersErr || !Array.isArray(userRows) || userRows.length === 0) return;
+
+        const dbIdToUid = new Map<number, string>();
+        userRows.forEach((row) => {
+          const dbId = Number(row.id);
+          const rowUid = String(row.uid ?? row.auth_user_id ?? dbId);
+          dbIdToUid.set(dbId, rowUid);
+          remoteUserIdsRef.current.add(rowUid);
+        });
+        setRemoteUserIds(Array.from(remoteUserIdsRef.current));
+
+        const txByDbId = new Map<number, PointEntry[]>();
+        (txRows ?? []).forEach((row) => {
+          const dbId = Number(row.user_id);
+          const entry: PointEntry = {
+            id: String(row.tx_key ?? row.id),
+            title: String(row.title ?? 'Giao dịch'),
+            date: String(row.tx_date ?? String(row.created_at ?? '').slice(0, 10)),
+            time: row.tx_time ? String(row.tx_time) : undefined,
+            points: Number(row.amount_vnd ?? 0),
+            kind:
+              row.kind === 'deposit' ||
+              row.kind === 'withdraw' ||
+              row.kind === 'interest' ||
+              row.kind === 'investment'
+                ? row.kind === 'investment'
+                  ? 'other'
+                  : row.kind
+                : 'other',
+            status: mapAdminTxStatus(row.status),
+            txCode: row.tx_code ? String(row.tx_code) : undefined,
+            vndAmount: Math.abs(Number(row.amount_vnd ?? 0)),
+            channel: row.channel ? String(row.channel) : undefined,
+            note: row.note ? String(row.note) : undefined,
+          };
+          const list = txByDbId.get(dbId) ?? [];
+          list.push(entry);
+          txByDbId.set(dbId, list);
+        });
+
+        const contractsByDbId = new Map<number, InvestmentRecord[]>();
+        (contractRows ?? []).forEach((row) => {
+          const dbId = Number(row.user_id);
+          const targetUid = dbIdToUid.get(dbId) ?? String(dbId);
+          const inv = firestoreDocToInvestment(String(row.contract_key ?? row.id), {
+            id: String(row.contract_key ?? row.id),
+            userId: targetUid,
+            contractCode: row.contract_code,
+            reconciliationCode: row.reconciliation_code,
+            brand: row.brand,
+            projectName: row.project_name,
+            amount: Number(row.principal ?? 0),
+            principal: Number(row.principal ?? 0),
+            expectedProfit: Number(row.expected_profit ?? 0),
+            profitRateStr: row.profit_rate_str,
+            durationText: row.duration_text,
+            durationMinutes: row.duration_minutes,
+            paymentMethod:
+              row.payment_method === 'vpoint' || row.payment_method === 'bank'
+                ? row.payment_method
+                : 'wallet',
+            paymentTerms: row.payment_terms,
+            startDate: row.start_date,
+            maturityDate: row.maturity_date,
+            signedAt: row.signed_at ? Date.parse(String(row.signed_at)) : Date.now(),
+            maturityAt: row.maturity_at ? Date.parse(String(row.maturity_at)) : undefined,
+            image: row.image,
+            status: row.status === 'completed' ? 'completed' : 'active',
+            reconciliationStatus: row.reconciliation_status === 'pending' ? 'pending' : 'reconciled',
+          });
+          const list = contractsByDbId.get(dbId) ?? [];
+          list.push(inv);
+          contractsByDbId.set(dbId, list);
+        });
+
+        const interestByDbId = new Map<number, InterestLogRecord[]>();
+        (interestRows ?? []).forEach((row) => {
+          const dbId = Number(row.user_id);
+          const targetUid = dbIdToUid.get(dbId) ?? String(dbId);
+          const log: InterestLogRecord = {
+            id: String(row.idempotency_key ?? row.id),
+            userId: targetUid,
+            idempotencyKey: String(row.idempotency_key ?? row.id),
+            date: String(row.payout_date ?? ''),
+            tier:
+              row.tier === 'gold' || row.tier === 'platinum' || row.tier === 'diamond'
+                ? row.tier
+                : 'member',
+            baseBalance: Number(row.base_balance ?? 0),
+            rate: Number(row.rate_percent ?? 0),
+            amount: Number(row.amount_vnd ?? 0),
+            status: row.status === 'paid' ? 'paid' : 'skipped',
+            triggeredBy: row.triggered_by === 'admin' ? 'admin' : 'cron',
+            scheduledAt: row.scheduled_at ? String(row.scheduled_at) : undefined,
+            createdAt: row.created_at ? Date.parse(String(row.created_at)) : Date.now(),
+          };
+          const list = interestByDbId.get(dbId) ?? [];
+          list.push(log);
+          interestByDbId.set(dbId, list);
+        });
+
+        const mappedAllCskh: CskhChatMessage[] = (cskhRows ?? []).map((row) => {
+          const dbId = Number(row.user_id);
+          const targetUid = dbIdToUid.get(dbId) ?? String(dbId);
+          const paths = Array.isArray(row.attachment_paths) ? row.attachment_paths : [];
+          return {
+            id: String(row.msg_key ?? row.id),
+            userId: targetUid,
+            from: row.sender_role === 'admin' ? 'admin' : 'user',
+            senderName: String(row.sender_name ?? 'CSKH'),
+            text: String(row.body ?? ''),
+            timeLabel: String(row.time_label ?? '00:00'),
+            timestamp: row.sent_at ? Date.parse(String(row.sent_at)) : Date.now(),
+            images: paths
+              .filter((p): p is string => typeof p === 'string' && p.length > 0)
+              .map((url, idx) => ({ id: `img_${row.id}_${idx}`, url, name: `attachment-${idx + 1}` })),
+          };
+        });
+
+        const mappedAuditLogs: AdminAuditLogRecord[] = (auditRows ?? []).map((row) => ({
+          id: String(row.audit_key ?? row.id),
+          action: String(row.action ?? 'admin_action'),
+          actorName: String(row.actor_email ?? 'Quản trị viên'),
+          actorEmail: String(row.actor_email ?? ''),
+          targetUserId: row.target_uid_snapshot ? String(row.target_uid_snapshot) : null,
+          targetLabel: row.target_label ? String(row.target_label) : null,
+          summary: String(row.summary ?? ''),
+          timestamp: row.created_at ? Date.parse(String(row.created_at)) : Date.now(),
+        }));
+
+        const mappedUsers: AdminUserRecord[] = userRows.map((profile) => {
+          const dbId = Number(profile.id);
+          const rowUid = dbIdToUid.get(dbId) ?? String(profile.uid ?? dbId);
+          const availableBalance = Math.max(0, Number(profile.available_balance ?? 0));
+          const lockedBalance = Math.max(0, Number(profile.locked_project_balance ?? 0));
+          const totalProfit = Math.max(0, Number(profile.total_profit_accumulated ?? 0));
+          const nextTier: CardTier =
+            profile.tier === 'gold' || profile.tier === 'platinum' || profile.tier === 'diamond'
+              ? profile.tier
+              : 'member';
+          const remoteInfo =
+            profile.info && typeof profile.info === 'object'
+              ? (profile.info as Partial<PersonalInfo>)
+              : {};
+          const rawEmail = String(profile.email ?? '');
+          const isSyntheticEmail = rawEmail.toLowerCase().endsWith('@member.vinclub.app');
+          return {
+            ...EMPTY_FALLBACK_USER,
+            id: rowUid,
+            fullName: String(profile.display_name || profile.username || 'HỘI VIÊN VINCLUB').toUpperCase(),
+            username: String(profile.username || extractUsernameFromFirebaseEmail(rawEmail) || rowUid),
+            phone: String(profile.phone ?? ''),
+            referralCode: String(profile.referral_code ?? ''),
+            registeredAt: String(profile.registered_at || nowDateTimeStr()),
+            memberCode: String(
+              profile.member_code || sanitizeId(`VC-${rowUid.slice(0, 8).toUpperCase()}`, 'VC-USER'),
+            ),
+            avatarUrl: typeof profile.avatar_url === 'string' ? profile.avatar_url : null,
+            points: availableBalance,
+            availableBalance,
+            tier: nextTier,
+            tierLockedByAdmin: Boolean(profile.tier_locked_by_admin),
+            lockedProjectBalance: lockedBalance,
+            totalProfitAccumulated: totalProfit,
+            lastInterestDate:
+              typeof profile.last_interest_date === 'string' ? profile.last_interest_date : null,
+            dailyInterestEnabled: Boolean(profile.daily_interest_enabled),
+            accountLocked: Boolean(profile.account_locked),
+            accountLockReason:
+              typeof profile.account_lock_reason === 'string' ? profile.account_lock_reason : null,
+            withdrawLocked: Boolean(profile.withdraw_locked),
+            withdrawLockReason:
+              typeof profile.withdraw_lock_reason === 'string' ? profile.withdraw_lock_reason : null,
+            isOnline: Boolean(profile.is_online),
+            lastActiveAt:
+              typeof profile.last_active_at === 'string'
+                ? Date.parse(profile.last_active_at) || undefined
+                : undefined,
+            info: {
+              ...EMPTY_FALLBACK_USER.info,
+              ...remoteInfo,
+              phone: remoteInfo.phone ?? String(profile.phone ?? ''),
+              email: remoteInfo.email ?? (isSyntheticEmail ? '' : rawEmail),
+            },
+            infoLocked: Boolean(profile.info_locked),
+            hasWithdrawPin: Boolean(profile.has_withdraw_pin),
+            withdrawPinHash:
+              typeof profile.withdraw_pin_hash === 'string' ? profile.withdraw_pin_hash : undefined,
+            kyc: {
+              status:
+                profile.kyc_status === 'verified' || profile.kyc_status === 'pending'
+                  ? profile.kyc_status
+                  : 'unverified',
+              frontImage: typeof profile.kyc_front_path === 'string' ? profile.kyc_front_path : null,
+              backImage: typeof profile.kyc_back_path === 'string' ? profile.kyc_back_path : null,
+              submittedAt:
+                typeof profile.kyc_submitted_at === 'string'
+                  ? Date.parse(profile.kyc_submitted_at) || null
+                  : null,
+              approvedAt:
+                typeof profile.kyc_approved_at === 'string'
+                  ? Date.parse(profile.kyc_approved_at) || null
+                  : null,
+              rejectReason:
+                typeof profile.kyc_reject_reason === 'string' ? profile.kyc_reject_reason : undefined,
+            },
+            cards: Array.isArray(profile.cards) ? (profile.cards as AdminUserRecord['cards']) : [],
+            vouchers: Array.isArray(profile.vouchers)
+              ? (profile.vouchers as AdminUserRecord['vouchers'])
+              : [],
+            signedContractIds: Array.isArray(profile.signed_contract_ids)
+              ? profile.signed_contract_ids.filter((id): id is string => typeof id === 'string')
+              : [],
+            cskhClearedBeforeMs:
+              typeof profile.cskh_cleared_before_ms === 'number'
+                ? profile.cskh_cleared_before_ms
+                : 0,
+            history: txByDbId.get(dbId) ?? [],
+            investments: contractsByDbId.get(dbId) ?? [],
+            interestLogs: interestByDbId.get(dbId) ?? [],
+          };
+        });
+
+        commitShared((prev) => ({
+          ...prev,
+          users: mappedUsers,
+          cskhMessages: mappedAllCskh,
+          adminAuditLogs: mappedAuditLogs,
+        }));
+      } catch {
+        // Giữ nguyên dữ liệu hiện tại nếu mạng gián đoạn
+      }
+    };
+
+    void syncAdminFromSupabase();
+
+    const adminChannel = supabase
+      .channel(`vinclub_admin_ssot_${firebaseUser.uid}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_audit_logs' }, () => {
+        void syncAdminFromSupabase();
+      })
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      void supabase.removeChannel(adminChannel);
+    };
+  }, [authReady, firebaseUser, isFirebaseAdmin, commitShared]);
+
   // Lắng nghe cấu hình mã giới thiệu công khai (hoạt động cả trước khi đăng nhập để xác thực trang đăng ký).
   useEffect(() => {
     const unsub = onSnapshot(
