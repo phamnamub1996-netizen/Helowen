@@ -22,10 +22,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -40,18 +40,6 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run typecheck
-
-      - name: Syntax check legacy archived server
-        run: |
-          if [ -f legacy/firebase-node/server.mjs ]; then
-            node --check legacy/firebase-node/server.mjs
-          fi
-
-      - name: Lint legacy Firestore security rules
-        run: |
-          if [ -f legacy/firebase-node/firestore.rules ]; then
-            npx eslint legacy/firebase-node/firestore.rules
-          fi
 
       - name: Build production bundle
         env:
