@@ -22,15 +22,15 @@ export function buildCorsHeaders(req: Request, allowPublic = false): Record<stri
 
   const headers: Record<string, string> = {
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-cron-secret',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     'Vary': 'Origin',
     'X-Content-Type-Options': 'nosniff',
   };
 
-  if (allowPublic && !origin) {
-    headers['Access-Control-Allow-Origin'] = '*';
-  } else if (origin && allowed.includes(origin)) {
+  if (origin && allowed.includes(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
+  } else if (allowPublic) {
+    headers['Access-Control-Allow-Origin'] = '*';
   }
 
   return headers;

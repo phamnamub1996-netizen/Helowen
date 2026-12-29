@@ -1,4 +1,8 @@
-import { getSupabaseAccessToken, getSupabaseFunctionsUrl } from './supabase';
+import {
+  getSupabaseAccessToken,
+  getSupabaseFunctionsUrl,
+  getSupabasePublishableKey,
+} from './supabase';
 
 export type PushPermissionState = NotificationPermission | 'unsupported';
 
@@ -214,12 +218,23 @@ async function getAccessToken(): Promise<string | null> {
   return getSupabaseAccessToken();
 }
 
+function buildPushHeaders(idToken?: string | null): Record<string, string> {
+  const publishableKey = getSupabasePublishableKey();
+  return {
+    ...(idToken ? { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` } : {}),
+    ...(publishableKey ? { apikey: publishableKey } : {}),
+  };
+}
+
 async function fetchVapidPublicKey(forceRefresh = false): Promise<string | null> {
   if (cachedVapidPublicKey && !forceRefresh) return cachedVapidPublicKey;
   const endpoint = resolvePushUrl('/public-key');
   if (!endpoint) return null;
   try {
-    const res = await fetch(endpoint, { cache: 'no-store' });
+    const res = await fetch(endpoint, {
+      cache: 'no-store',
+      headers: buildPushHeaders(),
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; publicKey?: string };
     if (data?.ok && typeof data.publicKey === 'string' && data.publicKey.length > 20) {
@@ -379,10 +394,7 @@ export async function subscribeDeviceToWebPush(): Promise<SubscribeWebPushResult
 
     const res = await fetch(subscribeUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildPushHeaders(idToken),
       body: JSON.stringify({
         subscription: subscription.toJSON(),
         platform: detectPushPlatform(),
@@ -440,10 +452,7 @@ export async function unsubscribeDeviceFromWebPush(): Promise<boolean> {
     if (endpoint && idToken && unsubscribeUrl) {
       await fetch(unsubscribeUrl, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
+        headers: buildPushHeaders(idToken),
         body: JSON.stringify({ endpoint }),
       }).catch(() => undefined);
     }
@@ -479,10 +488,7 @@ export async function dispatchServerWebPush(
 
     const res = await fetch(sendUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildPushHeaders(idToken),
       body: JSON.stringify({
         targetUserId: payload.targetUserId,
         title: payload.title,
@@ -521,10 +527,7 @@ export async function sendTestBackgroundPush(
     }
     const res = await fetch(testUrl, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
+      headers: buildPushHeaders(idToken),
       body: JSON.stringify({
         delaySeconds,
         title: 'VinClub · Thông báo biến động số dư',

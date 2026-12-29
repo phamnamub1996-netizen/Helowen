@@ -207,7 +207,7 @@ export async function approvePointRequestViaServer(
     txId,
     status: 'completed',
     points: Number(row.new_balance ?? row.balance_after ?? 0),
-    tier: (row.tier as CardTier | undefined) ?? 'member',
+    tier: ((row.new_tier ?? row.tier) as CardTier | undefined) ?? 'member',
     note: 'Đã đối soát & phê duyệt qua Supabase Ledger RPC.',
     notice: {
       id: `notice_tx_${txId}`,
@@ -227,7 +227,7 @@ export async function rejectPointRequestViaServer(
   reason?: string,
 ): Promise<AdminTxDecisionResponse> {
   const headers = await getBearerHeaders();
-  await requestJson<{ ok: true; result?: Record<string, unknown> }>(
+  const res = await requestJson<{ ok: true; result?: Record<string, unknown> }>(
     `/admin-ops/transactions/${encodeURIComponent(txId)}/transition`,
     {
       method: 'POST',
@@ -235,13 +235,14 @@ export async function rejectPointRequestViaServer(
       body: JSON.stringify({ status: 'rejected', reason }),
     },
   );
+  const row = res.result ?? {};
   return {
     ok: true,
     uid,
     txId,
     status: 'failed',
-    points: 0,
-    tier: 'member',
+    points: Number(row.new_balance ?? row.balance_after ?? 0),
+    tier: ((row.new_tier ?? row.tier) as CardTier | undefined) ?? 'member',
     note: reason || 'Giao dịch bị từ chối sau khi đối soát.',
     notice: {
       id: `notice_tx_${txId}`,

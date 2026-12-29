@@ -153,8 +153,25 @@ export async function updateMyProfileSelf(patch: {
 }): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
+
+  const snakePatch: Record<string, unknown> = {};
+  if (patch.displayName !== undefined) snakePatch.display_name = patch.displayName;
+  if (patch.phone !== undefined) snakePatch.phone = patch.phone;
+  if (patch.avatarUrl !== undefined) snakePatch.avatar_url = patch.avatarUrl;
+  if (patch.info !== undefined) snakePatch.info = patch.info;
+  if (patch.infoLocked !== undefined) snakePatch.info_locked = patch.infoLocked;
+  if (patch.hasWithdrawPin !== undefined) snakePatch.has_withdraw_pin = patch.hasWithdrawPin;
+  if (patch.withdrawPinHash !== undefined) snakePatch.withdraw_pin_hash = patch.withdrawPinHash;
+  if (patch.kycStatus !== undefined) snakePatch.kyc_status = patch.kycStatus;
+  if (patch.kycFrontPath !== undefined) snakePatch.kyc_front_path = patch.kycFrontPath;
+  if (patch.kycBackPath !== undefined) snakePatch.kyc_back_path = patch.kycBackPath;
+  if (patch.cards !== undefined) snakePatch.cards = patch.cards;
+  if (patch.signedContractIds !== undefined) {
+    snakePatch.signed_contract_ids = patch.signedContractIds;
+  }
+
   const { error } = await client.rpc('update_my_profile_self', {
-    p_patch: patch,
+    p_patch: snakePatch,
   });
   if (error) {
     throw new Error(error.message);

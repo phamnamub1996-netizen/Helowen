@@ -68,6 +68,8 @@ jobs:
 
       - name: Setup Supabase CLI
         uses: supabase/setup-cli@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           version: latest
 
@@ -104,7 +106,7 @@ jobs:
             local fn="$1"
             echo "Deploying Edge Function: ${fn}"
             case "$fn" in
-              health|daily-interest)
+              health|daily-interest|push)
                 supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
                 ;;
               *)

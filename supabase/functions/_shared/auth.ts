@@ -28,7 +28,11 @@ export async function verifyRequestUser(req: Request): Promise<VerifiedCaller | 
   if (!token) return null;
 
   const url = (Deno.env.get('SUPABASE_URL') ?? '').trim();
-  const anonKey = (Deno.env.get('SUPABASE_ANON_KEY') ?? '').trim();
+  const anonKey = (
+    Deno.env.get('SUPABASE_ANON_KEY') ??
+    Deno.env.get('SUPABASE_PUBLISHABLE_KEY') ??
+    ''
+  ).trim();
   if (!url || !anonKey) return null;
 
   const client = createClient(url, anonKey, {

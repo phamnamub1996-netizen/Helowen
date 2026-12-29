@@ -85,5 +85,6 @@ verify_jwt = true
 [functions.wheel]
 verify_jwt = true
 
+# push công khai GET /push/public-key (VAPID public key) và tự xác thực JWT qua verifyRequestUser() cho /subscribe, /unsubscribe, /send, /test
 [functions.push]
-verify_jwt = true
+verify_jwt = false

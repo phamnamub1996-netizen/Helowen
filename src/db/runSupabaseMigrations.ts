@@ -185,6 +185,8 @@ async function main() {
         checksum_sha256 TEXT NOT NULL,
         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE public._vinclub_sql_migrations ENABLE ROW LEVEL SECURITY;
+      REVOKE ALL ON TABLE public._vinclub_sql_migrations FROM PUBLIC, anon, authenticated;
     `);
 
     const appliedRes = await client.query<{ filename: string; checksum_sha256: string }>(

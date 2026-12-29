@@ -92,11 +92,11 @@ async function deliverToUserSubscriptions(
 }
 
 Deno.serve(async (req: Request) => {
-  const preflight = handleCorsPreflight(req);
-  if (preflight) return preflight;
-
   const url = new URL(req.url);
   const subPath = url.pathname.replace(/^\/push\/?/, '').replace(/\/+$/, '');
+
+  const preflight = handleCorsPreflight(req, subPath === 'public-key');
+  if (preflight) return preflight;
 
   if (subPath === 'public-key' && req.method === 'GET') {
     const publicKey = (Deno.env.get('VAPID_PUBLIC_KEY') ?? '').trim();
