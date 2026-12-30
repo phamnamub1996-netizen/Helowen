@@ -1,6 +1,6 @@
 # Hướng dẫn Deploy Supabase Dashboard, Rà soát RLS & Rollback
 
-Tài liệu này bao gồm: (1) ma trận **Row Level Security (RLS)** cho toàn bộ 17 bảng & 3 Storage buckets, (2) checklist triển khai từng bước lên **staging / production**, (3) thiết lập `pg_cron` khung **08:00–10:00 GMT+7**, và (4) quy trình đối soát / rollback an toàn.
+Tài liệu này bao gồm: (1) ma trận **Row Level Security (RLS)** cho toàn bộ 17 bảng & 3 Storage buckets, (2) checklist triển khai từng bước lên **staging / production**, (3) thiết lập `pg_cron` lúc **09:00 GMT+7**, và (4) quy trình đối soát / rollback an toàn.
 
 ## 1. Bảng rà soát Row Level Security (RLS)
 
@@ -17,7 +17,7 @@ Tất cả 17 bảng đều đã bật `ENABLE ROW LEVEL SECURITY` trong `supaba
 | `public.search_history` | Chủ sở hữu hoặc Admin | Chủ sở hữu `INSERT`/`DELETE`; `UPDATE` chỉ Admin | Chặn đọc chéo lịch sử giữa hội viên. |
 | `public.search_analytics_daily` | Chỉ Admin / `service_role` | Chỉ Admin / `service_role` | Thống kê nội bộ. |
 | `public.qr_sessions` | Chủ sở hữu hoặc Admin | Chỉ Admin / `service_role` (hoặc RPC `create_qr_session`) | Hết hạn sau 10 phút. |
-| `public.interest_logs` | Chủ sở hữu hoặc Admin | Chỉ Admin / `service_role` | Khóa idempotency `{uid}_{YYYY-MM-DD}`, khung 08:00–10:00 GMT+7. |
+| `public.interest_logs` | Chủ sở hữu hoặc Admin | Chỉ Admin / `service_role`; DB trigger chặn `UPDATE`/`DELETE` | Khóa idempotency `{uid}_{YYYY-MM-DD}`; DB từ chối ghi trước 09:00 hoặc lệch ngày Việt Nam. |
 | `public.ledger_entries` | Chủ sở hữu hoặc Admin | Chỉ `service_role`/RPC (trigger chặn `UPDATE`/`DELETE`) | Sổ cái bất biến (append-only). |
 | `public.cskh_messages` | Chủ sở hữu hoặc Admin | Chủ sở hữu `INSERT` tin gửi đi; còn lại Admin | Hỗ trợ hội thoại CSKH 24/7. |
 | `public.direct_messages` | Chủ sở hữu hoặc Admin | Chỉ Admin / `service_role` | Thông báo hộp thư trực tiếp. |
@@ -73,6 +73,7 @@ supabase secrets set VAPID_PRIVATE_KEY="<vapid-private-key>"
 supabase secrets set VAPID_SUBJECT="mailto:admin@your-domain.com"
 ```
 *(Không đặt `SERVICE_ROLE_KEY` vào biến `VITE_*` hoặc GitHub mã nguồn.)*
+Để `pg_cron` gọi Edge Function, thêm hai secrets tương ứng trong **Database → Vault** với tên chính xác `project_url` (`https://<PROJECT_REF>.supabase.co`) và `cron_secret` (cùng giá trị `CRON_SECRET` phía trên). Thực hiện qua Vault UI, không ghi giá trị bí mật vào migration hoặc Git.
 
 ### Bước 4: Deploy toàn bộ 6 Edge Functions
 ```bash
@@ -113,14 +114,18 @@ Vì Supabase không host trực tiếp ứng dụng web, kết nối repository 
   - `VITE_SUPABASE_PUBLISHABLE_KEY`
   - `VITE_GOOGLE_MAPS_API_KEY` (tùy chọn)
 
-### Bước 6: Lên lịch `pg_cron` cho `daily-interest` (08:00–10:00 GMT+7)
+### Bước 6: Lên lịch `pg_cron` cho `daily-interest` (09:00 GMT+7)
 1. **Xác nhận đã dừng hẳn `server.mjs` cũ** (chỉ giữ bản lưu tại `legacy/firebase-node/`).
-2. Khung `08:00–10:00` GMT+7 tương ứng **`01:00–03:00` UTC**. Tạo lịch gọi mỗi 5 phút (`*/5 1-3 * * *` UTC) qua `pg_net` + Supabase Vault (không hardcode `CRON_SECRET` trong SQL file commit lên Git):
+2. **09:00 giờ Việt Nam (Asia/Ho_Chi_Minh) = 02:00 UTC**. Trước khi push migration, lưu `project_url` và `cron_secret` vào Supabase Vault. Migration `20261230132000_daily_interest_0900_cutoff.sql` tự tạo lịch bắt đầu lúc `09:00`, sau đó thử lại mỗi 5 phút đến `09:55` để khôi phục lỗi tạm thời; database chống ghi trùng. Lịch cũ `vinclub-daily-interest-window` được thay thế. Nếu secrets được thêm sau migration, chạy SQL sau:
 ```sql
--- Chạy 1 lần trong SQL Editor sau khi đã lưu vault secrets `project_url` và `cron_secret`
+-- Chạy 1 lần trong SQL Editor sau khi đã lưu vault secrets `project_url` và `cron_secret`.
+SELECT cron.unschedule(jobid)
+FROM cron.job
+WHERE jobname IN ('vinclub-daily-interest-window', 'vinclub-daily-interest-0900');
+
 SELECT cron.schedule(
-  'vinclub-daily-interest-window',
-  '*/5 1-3 * * *',
+  'vinclub-daily-interest-0900',
+  '*/5 2 * * *',
   $$
   SELECT net.http_post(
     url := (SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = 'project_url') || '/functions/v1/daily-interest',
@@ -133,7 +138,8 @@ SELECT cron.schedule(
   $$
 );
 ```
-3. Edge Function tự tính slot ngẫu nhiên (SHA-256 theo `uid + dateKey`) trong 120 phút `[08:00, 10:00)` GMT+7 và gọi `settle_daily_interest_user` idempotent 1 lần/ngày/user.
+3. Edge Function từ chối yêu cầu trước 09:00. Migration `20261230132000_daily_interest_0900_cutoff.sql` còn kiểm tra ngày/giờ bằng `clock_timestamp()` trong PostgreSQL, ghi mốc dự kiến 09:00 GMT+7, và chặn sửa/xóa nhật ký lãi. RPC `settle_daily_interest_user` tiếp tục khóa hàng người dùng, kiểm tra công tắc lãi, lấy hạng đã khóa hoặc tính theo số dư, rồi cập nhật giao dịch/số dư/sổ cái nguyên tử, tối đa một lần mỗi ngày.
+4. Cron là bộ kích hoạt, không phải cam kết thời gian chạy chính xác đến từng giây. Nếu Supabase gặp sự cố lúc 09:00, các lần chạy lại đến 09:55 chỉ cộng lãi một lần theo giờ máy chủ; xem `cron.job_run_details` và đối soát `interest_logs`/`ledger_entries` sau sự cố.
 
 ### Bước 7: Đối soát bảo mật & sổ cái
 - Vào **Database → Advisors → Security**: xác nhận 0 cảnh báo bảng tắt RLS.

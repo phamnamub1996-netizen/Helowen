@@ -9,6 +9,7 @@
 - `supabase/migrations/` — 8 SQL migrations đánh số thứ tự (`000001`–`000008`), bao gồm 19 bảng có bật RLS, trigger tự tạo hồ sơ khi đăng ký, views `profiles` & `wallet_transactions`, bảng `memberships` & `privileges`, sổ cái bất biến và RPC nguyên tử.
 - `supabase/sql/supabase_sql_editor_bootstrap.sql` — Script SQL rút gọn có thể dán chạy trực tiếp trên **Supabase SQL Editor**.
 - `supabase/functions/` — 6 Edge Functions Deno (`health`, `search`, `daily-interest`, `admin-ops`, `wheel`, `push`).
+- `supabase/migrations/20261230132000_daily_interest_0900_cutoff.sql` — database kiểm tra cutoff 09:00 GMT+7, chống sửa/xóa nhật ký lãi.
 - `vercel.json` & `public/_redirects` — Cấu hình auto-deploy SPA cho Vercel và Cloudflare Pages.
 
 ## 1. Cài đặt & chạy local

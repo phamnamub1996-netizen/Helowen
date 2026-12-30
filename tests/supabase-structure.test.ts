@@ -238,8 +238,16 @@ test('Confirmed business invariants & Supabase SSOT rules remain intact', () => 
   assert.ok(cskhPage.includes('Trực tuyến 24/7'), 'CSKH 24/7 online status must be preserved');
 
   const dailyEdge = readText('supabase/functions/daily-interest/index.ts');
-  assert.ok(dailyEdge.includes('08:00-10:00 GMT+7'), 'Randomized 08:00-10:00 GMT+7 window must be set');
+  assert.ok(dailyEdge.includes('09:00 GMT+7'), 'Daily interest must use the fixed Vietnam 09:00 cutoff');
+  assert.ok(dailyEdge.includes('isBeforeCutoff'), 'Daily interest must reject requests before 09:00');
+  assert.equal(dailyEdge.includes('computeRandomPayoutSlot'), false, 'Daily interest must not use randomized payout slots');
   assert.ok(dailyEdge.includes('settle_daily_interest_user'), 'Edge function must call atomic RPC');
+  assert.equal(dailyEdge.includes('forceAllDue'), false, 'Admin requests must not bypass the 09:00 cutoff');
+
+  const cutoffMigration = readText('supabase/migrations/20261230132000_daily_interest_0900_cutoff.sql');
+  assert.match(cutoffMigration, /clock_timestamp\(\)/i, 'Database clock must enforce the daily-interest cutoff');
+  assert.match(cutoffMigration, /09:00:00/i, 'Database cutoff must be exactly 09:00 Vietnam time');
+  assert.match(cutoffMigration, /BEFORE UPDATE OR DELETE ON public\.interest_logs/i, 'Interest logs must be immutable');
 
   const clientInterest = readText('src/services/dailyInterestService.ts');
   assert.equal(

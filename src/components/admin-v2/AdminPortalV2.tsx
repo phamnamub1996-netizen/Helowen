@@ -1244,7 +1244,7 @@ export default function AdminPortalV2({
     if (interestBusy) return;
     setInterestBusy(true);
     try {
-      const res = await admin.runDailyInterestBatch({ forceBeforeCutoff: true });
+      const res = await admin.runDailyInterestBatch();
       if (!res.ok) {
         onNotify(res.error || 'Không thể chốt lãi 09:00.');
         return;
@@ -1252,7 +1252,7 @@ export default function AdminPortalV2({
       const s = res.summary;
       onNotify(
         s
-          ? `Chốt lãi ${s.dateKey}: cộng lãi ${s.creditedCount} tài khoản (+${formatVnd(s.totalInterestPaid)})`
+          ? `Chốt lãi ${s.dateKey}: cộng lãi ${s.creditedCount} tài khoản (+${formatVnd(s.totalInterestPaid)})${s.failedCount ? `; ${s.failedCount} lỗi, hệ thống sẽ thử lại đến 09:55` : ''}`
           : 'Đã chạy chốt lãi 09:00 thành công',
       );
     } finally {

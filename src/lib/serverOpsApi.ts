@@ -84,6 +84,30 @@ export interface AdminResetPasswordResponse {
   uid: string;
 }
 
+export interface DailyInterestRunResponse {
+  ok: true;
+  skippedBeforeCutoff?: boolean;
+  timezone?: string;
+  payoutTime?: string;
+  vietnamNow?: {
+    dateKey: string;
+  };
+  summary?: {
+    scanned: number;
+    creditedCount: number;
+    alreadyProcessedCount: number;
+    skippedCount: number;
+    failedCount: number;
+    totalInterestPaid: number;
+  };
+}
+
+export interface DailyInterestRunSuccessResponse extends DailyInterestRunResponse {
+  skippedBeforeCutoff?: false;
+  vietnamNow: { dateKey: string };
+  summary: NonNullable<DailyInterestRunResponse['summary']>;
+}
+
 export class ServerOpsError extends Error {
   status: number;
   code?: string;
@@ -369,6 +393,28 @@ export async function resetUserPasswordViaServer(
       body: JSON.stringify({ password }),
     },
   );
+}
+
+export async function runDailyInterestBatchViaServer(): Promise<DailyInterestRunSuccessResponse> {
+  const headers = await getBearerHeaders();
+  const result = await requestJson<DailyInterestRunResponse>('/daily-interest', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  if (result.skippedBeforeCutoff) {
+    throw new ServerOpsError(
+      'Chốt lãi chỉ được thực hiện từ 09:00 (giờ Việt Nam).',
+      409,
+      'DAILY_INTEREST_BEFORE_CUTOFF',
+    );
+  }
+  const summary = result.summary;
+  const dateKey = result.vietnamNow?.dateKey;
+  if (!summary || !dateKey) {
+    throw new ServerOpsError('Máy chủ không trả về kết quả chốt lãi hợp lệ.');
+  }
+  return { ...result, skippedBeforeCutoff: false, summary, vietnamNow: { dateKey } };
 }
 
 export async function settleContractViaServer(contractKey: string): Promise<{

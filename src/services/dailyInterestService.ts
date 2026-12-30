@@ -2,9 +2,8 @@ import { getSupabaseClient } from '../lib/supabase';
 import type { CardTier, InterestLogRecord, InvestmentRecord } from '../types';
 
 export const DAILY_INTEREST_TIMEZONE = 'Asia/Ho_Chi_Minh';
-export const DAILY_INTEREST_WINDOW_START_HOUR = 8;
-export const DAILY_INTEREST_WINDOW_END_HOUR = 10;
-export const DAILY_INTEREST_CUTOFF_HOUR = DAILY_INTEREST_WINDOW_START_HOUR;
+export const DAILY_INTEREST_PAYOUT_HOUR = 9;
+export const DAILY_INTEREST_CUTOFF_HOUR = DAILY_INTEREST_PAYOUT_HOUR;
 
 /** Tỷ lệ lãi ngày (%) theo hạng thẻ — áp dụng duy nhất trên availableBalance */
 export const DAILY_INTEREST_RATES: Record<CardTier, number> = {
@@ -104,13 +103,11 @@ export function getVietnamTimeInfo(now: Date = new Date()): VietnamTimeInfo {
   const minute = Number.isFinite(rawMinute) ? rawMinute : 0;
 
   const dateKey = `${year}-${month}-${day}`;
-  const isAfterCutoff = hour >= DAILY_INTEREST_WINDOW_START_HOUR;
+  const isAfterCutoff = hour >= DAILY_INTEREST_PAYOUT_HOUR;
   const timeLabel = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-  const scheduledLabel = `08:00–10:00 (${day}/${month}/${year})`;
+  const scheduledLabel = `09:00 (${day}/${month}/${year})`;
   const nextRunLabel =
-    hour >= DAILY_INTEREST_WINDOW_END_HOUR
-      ? '08:00–10:00 ngày mai (GMT+7)'
-      : '08:00–10:00 hôm nay (GMT+7)';
+    isAfterCutoff ? '09:00 ngày mai (GMT+7)' : '09:00 hôm nay (GMT+7)';
 
   return {
     dateKey,
@@ -169,7 +166,7 @@ export function computeLockedProjectBalance(investments: InvestmentRecord[]): nu
 /**
  * ĐÃ VÔ HIỆU HÓA GHI LÃI TRÊN CLIENT/FIRESTORE ĐỂ TRÁNH CỘNG TRÙNG.
  * Nguồn sự thật duy nhất (SSOT) chốt lãi ngày là Supabase Edge Function `daily-interest`
- * chạy qua `pg_cron` (khung giờ ngẫu nhiên 08:00–10:00 GMT+7, idempotency `{uid}_{YYYY-MM-DD}`,
+ * chạy qua `pg_cron` (từ 09:00 GMT+7, idempotency `{uid}_{YYYY-MM-DD}`,
  * `kind = 'interest'`).
  */
 export async function calculateDailyInterestForUser(
@@ -193,7 +190,7 @@ export async function calculateDailyInterestForUser(
     rate: 0,
     amount: 0,
     reason:
-      'Chốt lãi ngày được thực thi duy nhất trên Supabase Edge Function `daily-interest` (khung giờ ngẫu nhiên 08:00–10:00 GMT+7).',
+      'Chốt lãi ngày được thực thi duy nhất trên Supabase Edge Function `daily-interest` từ 09:00 (GMT+7).',
   };
 }
 

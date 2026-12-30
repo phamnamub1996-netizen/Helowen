@@ -134,6 +134,7 @@ import {
   rejectKycViaServer,
   rejectPointRequestViaServer,
   resetUserPasswordViaServer,
+  runDailyInterestBatchViaServer,
   spinServerWheel,
   updateUserTierViaServer,
 } from '../lib/serverOpsApi';
@@ -152,7 +153,6 @@ import { formatBalanceAlertMessage, parseBalanceAlertNotice } from '../lib/balan
 import { createRealtimeNotificationDoc, syncUserPresence } from '../lib/firestoreSync';
 import { dispatchServerWebPush } from '../lib/pwaPush';
 import {
-  calculateDailyInterestForAllUsers,
   calculateDailyInterestForUser,
   computeLockedProjectBalance,
   DAILY_INTEREST_RATES,
@@ -552,7 +552,6 @@ export function useAccount() {
   const remoteUserIdsRef = useRef<Set<string>>(new Set());
   const remoteDirectMsgIdsRef = useRef<Set<string>>(new Set());
   const processedProjectEventsRef = useRef<Set<string>>(new Set());
-  const autoInterestCheckedRef = useRef<Set<string>>(new Set());
   const autoContractSettledRef = useRef<Set<string>>(new Set());
   const pendingRegistrationMetaRef = useRef<{
     username: string;
@@ -2603,89 +2602,6 @@ export function useAccount() {
       publishPresence(false);
     };
   }, [isAuthenticated, isFirebaseSyncedUser, activeUser.id, activeUser.accountLocked, commitShared]);
-
-  // Tự động kiểm tra tại/sau 09:00 sáng (Asia/Ho_Chi_Minh) cho hội viên được Admin bật tính lãi 09:00
-  // (kiểm tra ngay khi vào app và mỗi 60 giây để tự động cộng ngay khi đồng hồ điểm 09:00).
-  useEffect(() => {
-    if (!authReady || !firebaseUser || !isFirebaseMemberSyncEligible(firebaseUser)) return undefined;
-    if (activeUser.id !== firebaseUser.uid) return undefined;
-    if (!activeUser.dailyInterestEnabled) return undefined;
-
-    const runCheck = () => {
-      if (!remoteUserIdsRef.current.has(firebaseUser.uid)) return;
-      const vn = getVietnamTimeInfo();
-      if (!vn.isAfterCutoff) return;
-      if (availableBalance <= 0) return;
-      if (lastInterestDate === vn.dateKey) return;
-
-      const checkKey = `${firebaseUser.uid}_${vn.dateKey}`;
-      if (autoInterestCheckedRef.current.has(checkKey)) return;
-      autoInterestCheckedRef.current.add(checkKey);
-
-      void calculateDailyInterestForUser(firebaseUser.uid, {
-        dateKey: vn.dateKey,
-        triggeredBy: 'member_sync',
-      }).catch(() => {
-        autoInterestCheckedRef.current.delete(checkKey);
-      });
-    };
-
-    runCheck();
-    const timer = window.setInterval(runCheck, 60_000);
-    return () => window.clearInterval(timer);
-  }, [
-    authReady,
-    firebaseUser,
-    activeUser.id,
-    activeUser.dailyInterestEnabled,
-    availableBalance,
-    lastInterestDate,
-  ]);
-
-  // Admin: tự động chốt lãi 09:00 sáng (Asia/Ho_Chi_Minh) cho toàn bộ người chơi đang bật công tắc tính lãi.
-  useEffect(() => {
-    if (!authReady || !firebaseUser || !isFirebaseAdmin) return undefined;
-    let cancelled = false;
-
-    const runAdminScheduledInterest = async () => {
-      const vn = getVietnamTimeInfo();
-      if (!vn.isAfterCutoff) return;
-
-      const candidates = sharedRef.current.users.filter(
-        (u) =>
-          u.dailyInterestEnabled === true &&
-          u.points > 0 &&
-          u.lastInterestDate !== vn.dateKey &&
-          remoteUserIdsRef.current.has(u.id),
-      );
-
-      for (const candidate of candidates) {
-        if (cancelled) return;
-        const checkKey = `admin_${candidate.id}_${vn.dateKey}`;
-        if (autoInterestCheckedRef.current.has(checkKey)) continue;
-        autoInterestCheckedRef.current.add(checkKey);
-
-        try {
-          await calculateDailyInterestForUser(candidate.id, {
-            dateKey: vn.dateKey,
-            triggeredBy: 'cron',
-          });
-        } catch {
-          autoInterestCheckedRef.current.delete(checkKey);
-        }
-      }
-    };
-
-    void runAdminScheduledInterest();
-    const timer = window.setInterval(() => {
-      void runAdminScheduledInterest();
-    }, 60_000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [authReady, firebaseUser, isFirebaseAdmin, shared.users]);
 
   // Tự động tính toán và hoàn trả gốc + lãi đúng theo bản hợp đồng khi đến ngày đáo hạn (GMT+7).
   const settleMaturedContractsLocal = useCallback(
@@ -6872,17 +6788,6 @@ export function useAccount() {
           try {
             await adminSetUserDailyInterestDoc(userId, enabled);
             synced = true;
-            if (enabled) {
-              const vn = getVietnamTimeInfo();
-              if (vn.isAfterCutoff && target.points > 0 && target.lastInterestDate !== vn.dateKey) {
-                void calculateDailyInterestForUser(userId, {
-                  dateKey: vn.dateKey,
-                  triggeredBy: 'admin',
-                }).catch(() => {
-                  // Sẽ được kiểm tra lại tự động ở chu kỳ 60s kế tiếp
-                });
-              }
-            }
           } catch (error) {
             return {
               ok: false,
@@ -6896,10 +6801,7 @@ export function useAccount() {
         return { ok: true, synced };
       },
 
-      runDailyInterestBatch: async (options?: {
-        dateKey?: string;
-        forceBeforeCutoff?: boolean;
-      }): Promise<{ ok: boolean; summary?: DailyInterestBatchSummary; error?: string }> => {
+      runDailyInterestBatch: async (): Promise<{ ok: boolean; summary?: DailyInterestBatchSummary; error?: string }> => {
         if (!isFirebaseAdmin) {
           return {
             ok: false,
@@ -6907,11 +6809,20 @@ export function useAccount() {
           };
         }
         try {
-          const summary = await calculateDailyInterestForAllUsers({
-            dateKey: options?.dateKey,
-            triggeredBy: 'admin',
-            forceBeforeCutoff: options?.forceBeforeCutoff ?? true,
-          });
+          const result = await runDailyInterestBatchViaServer();
+          const edgeSummary = result.summary;
+          const summary: DailyInterestBatchSummary = {
+            dateKey: result.vietnamNow.dateKey,
+            timezone: result.timezone ?? 'Asia/Ho_Chi_Minh',
+            executedAt: Date.now(),
+            totalUsers: edgeSummary.scanned,
+            creditedCount: edgeSummary.creditedCount,
+            skippedCount: edgeSummary.skippedCount,
+            alreadyProcessedCount: edgeSummary.alreadyProcessedCount,
+            failedCount: edgeSummary.failedCount,
+            totalInterestPaid: edgeSummary.totalInterestPaid,
+            results: [],
+          };
           recordAdminAudit({
             action: 'run_interest_batch',
             summary: `Chốt lãi ${summary.dateKey}: cộng lãi ${summary.creditedCount}/${summary.totalUsers} tài khoản (+${formatVnd(summary.totalInterestPaid)})`,
@@ -6923,7 +6834,7 @@ export function useAccount() {
             error:
               error instanceof Error
                 ? error.message
-                : 'Không thể chạy chốt lãi hàng ngày trên Firestore.',
+                : 'Không thể chạy chốt lãi hàng ngày trên Supabase.',
           };
         }
       },
