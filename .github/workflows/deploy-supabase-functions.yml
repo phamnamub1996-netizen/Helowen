@@ -1,13 +1,9 @@
 name: Deploy Supabase Edge Functions
 
+# Chỉ chạy tay: Supabase GitHub Integration (Deploy to production) tự deploy migrations
+# và Edge Functions khi push lên main. Chạy workflow này khi cần đẩy cấu hình Auth
+# (supabase config push) hoặc đồng bộ secrets của Edge Functions.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'supabase/functions/**'
-      - 'supabase/config.toml'
-      - '.github/workflows/deploy-supabase-functions.yml'
   workflow_dispatch:
     inputs:
       function_name:
