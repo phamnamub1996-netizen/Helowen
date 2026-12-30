@@ -79,6 +79,11 @@ export interface AdminUpdateTierResponse {
   notice: DirectInboxMessage;
 }
 
+export interface AdminResetPasswordResponse {
+  ok: true;
+  uid: string;
+}
+
 export class ServerOpsError extends Error {
   status: number;
   code?: string;
@@ -349,6 +354,21 @@ export async function updateUserTierViaServer(
       type: 'system',
     } as unknown as DirectInboxMessage,
   };
+}
+
+export async function resetUserPasswordViaServer(
+  uid: string,
+  password: string,
+): Promise<AdminResetPasswordResponse> {
+  const headers = await getBearerHeaders();
+  return requestJson<AdminResetPasswordResponse>(
+    `/admin-ops/users/${encodeURIComponent(uid)}/password`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password }),
+    },
+  );
 }
 
 export async function settleContractViaServer(contractKey: string): Promise<{
