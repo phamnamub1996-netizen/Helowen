@@ -68,6 +68,9 @@ function mapSupabaseAuthErrorVi(rawMessage: string): string {
   if (msg.includes('provider is not enabled')) {
     return 'Đăng nhập Google chưa được bật trên Supabase Dashboard (Authentication → Providers → Google).';
   }
+  if (msg.includes('invalid path specified in request url') || msg.includes('pgrst125')) {
+    return 'URL Supabase chưa đúng. Hãy dùng Project URL gốc (ví dụ https://<PROJECT_REF>.supabase.co), không thêm /rest/v1.';
+  }
   return rawMessage;
 }
 

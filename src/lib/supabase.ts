@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { normalizeSupabaseProjectUrl } from './supabaseUrl';
 
 let cachedClient: SupabaseClient | null = null;
 
@@ -8,7 +9,7 @@ function readViteEnv(key: 'VITE_SUPABASE_URL' | 'VITE_SUPABASE_PUBLISHABLE_KEY')
 }
 
 export function getSupabaseUrl(): string {
-  return readViteEnv('VITE_SUPABASE_URL');
+  return normalizeSupabaseProjectUrl(readViteEnv('VITE_SUPABASE_URL'));
 }
 
 export function getSupabasePublishableKey(): string {
