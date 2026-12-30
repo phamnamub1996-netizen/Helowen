@@ -39,6 +39,20 @@ npm test           # Kiểm tra cấu trúc Supabase, RLS và sổ cái
 npm run build      # Đóng gói production vào dist/
 ```
 
+### Widget chat hỗ trợ (tùy chọn)
+
+Đặt các biến sau trong `.env.local` hoặc phần Environment Variables của Vercel, rồi build/deploy lại:
+
+- Crisp: `VITE_CHAT_PROVIDER=crisp`, `VITE_CHAT_WIDGET_ID=<CRISP_WEBSITE_ID>`.
+- Tawk.to: `VITE_CHAT_PROVIDER=tawk`, `VITE_CHAT_WIDGET_ID=<PROPERTY_ID>/<WIDGET_ID>`.
+- Không dùng widget: `VITE_CHAT_PROVIDER=none` (mặc định).
+
+Widget gửi tên, email và hạng của hội viên đã đăng nhập cho nhà cung cấp được chọn. Kiểm tra chính sách quyền riêng tư và cấu hình của nhà cung cấp trước khi bật; Tawk.to có thể yêu cầu cấu hình Secure Mode và xác thực bổ sung để cập nhật tên/email. Lỗi cập nhật được ghi vào console. Widget bị ẩn khi rời giao diện hội viên; SDK bên thứ ba vẫn được giữ trên trang để tránh tải trùng khi quay lại.
+
+Việc gắn thuộc tính không xác thực danh tính với nhà cung cấp. Đặc biệt, API `logout` của Tawk.to dành cho phiên đăng nhập Tawk.to, nên tích hợp này không bảo đảm tách lịch sử trò chuyện khi nhiều tài khoản dùng chung trình duyệt; cần cấu hình tích hợp đăng nhập xác thực phía máy chủ trước khi sử dụng cho hỗ trợ có thông tin nhạy cảm.
+
+Khi chưa cấu hình Supabase, ứng dụng không khởi tạo client Supabase; các chức năng cần kết nối vẫn không khả dụng cho đến khi điền URL và publishable key.
+
 ## 2. Tạo bảng SQL & RLS trên Supabase PostgreSQL
 
 ### Cách A (Khuyến nghị — Supabase CLI, đầy đủ 8 migrations + Edge Functions)
