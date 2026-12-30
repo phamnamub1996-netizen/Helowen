@@ -28,7 +28,7 @@ Tài liệu này mô tả kiến trúc sau khi chuyển đổi toàn bộ backen
 │       ├── _shared/             # CORS allowlist & xác thực JWT / CRON_SECRET
 │       ├── health/              # GET /health (verify_jwt = false)
 │       ├── search/              # GET /search, GET/POST/DELETE /history, POST /sync (admin)
-│       ├── daily-interest/      # POST /daily-interest (CRON_SECRET / Admin, 08:00–10:00 GMT+7)
+│       ├── daily-interest/      # POST /daily-interest (CRON_SECRET / Admin, cutoff 09:00 GMT+7)
 │       ├── admin-ops/           # Xóa user Auth+DB cascade, duyệt giao dịch, KYC, hạng thẻ
 │       ├── wheel/               # Vòng quay may mắn atomic qua RPC wheel_*_atomic
 │       └── push/                # Lưu/xóa subscription, trả VAPID public key, gửi /send & /test
@@ -59,7 +59,7 @@ Tài liệu này mô tả kiến trúc sau khi chuyển đổi toàn bộ backen
 | **21 mục tìm kiếm hợp nhất** | `supabase/seed.sql`, `supabase/functions/search/` | Hỗ trợ `feature:*`, `utility:*`, `news:*`, lịch sử cá nhân & `POST /search/sync` (chỉ Admin). |
 | **QR Studio** (quét / tạo / VietQR, hiệu lực 10 phút) | `src/components/admin-v2/QrStudioView.tsx`, RPC `create_qr_session` / `submit_deposit_with_qr` | Giữ nguyên giao diện & lưu ý 10 phút; phía DB chặn QR hết hạn và chống trùng `receipt_sha256`. |
 | **CSKH 24/7** | `src/components/CskhPage.tsx`, `cskh_messages` | Giữ nguyên ảnh đại diện `cskh_support_avatar_1798406948122.jpg` và trạng thái `Trực tuyến 24/7`. |
-| **Chốt lãi hàng ngày (SSOT)** | `supabase/functions/daily-interest/` + RPC `settle_daily_interest_user` | **Ngẫu nhiên 08:00–10:00 GMT+7** (`Asia/Ho_Chi_Minh`) bằng SHA-256 deterministic theo user/ngày; `kind = 'interest'`; idempotency `{uid}_{YYYY-MM-DD}`. Đã tắt ghi lãi trên client & cô lập `server.mjs`. |
+| **Chốt lãi hàng ngày (SSOT)** | `supabase/functions/daily-interest/` + RPC `settle_daily_interest_user` | Cron chạy lúc **09:00 GMT+7**; database xác thực ngày/giờ theo đồng hồ máy chủ, kiểm tra bật lãi/hạng và ghi sổ nguyên tử; idempotency `{uid}_{YYYY-MM-DD}`. Lãi/sổ cái bất biến; client không được tự ghi. |
 | **Thanh toán hợp đồng** | `investment_contracts` | Mặc định `payment_method = 'wallet'`. |
 | **Xóa người dùng đồng bộ** | `supabase/functions/admin-ops/` + RPC `admin_delete_user_cascade` | Xóa đồng bộ **Supabase Auth + DB cascade** (nếu user đã có `ledger_entries` bất biến thì anonymize + gỡ liên kết Auth + khóa tài khoản) và ghi `admin_audit_logs`. |
 | **Ánh xạ tài khoản cũ** | `public.users` | Dùng `auth_user_id UUID UNIQUE REFERENCES auth.users(id)` làm định danh chính kèm `legacy_firebase_uid TEXT UNIQUE`. |
