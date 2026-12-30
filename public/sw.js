@@ -1,4 +1,4 @@
-const SW_CACHE_NAME = 'vinclub-pwa-shell-v6';
+const SW_CACHE_NAME = 'vinclub-pwa-shell-v7';
 const PRECACHE_URLS = [
   '/manifest.webmanifest',
   '/icons/icon-192.png',

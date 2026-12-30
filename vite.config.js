@@ -17,8 +17,8 @@ function subpathPublicAssetsPlugin(base) {
   if (base === '/') return null;
   const rewriteRootPaths = (text) =>
     text
-      .replace(/(['"(])\/(assets|icons|crystal-heart)\//g, `$1${base}$2/`)
-      .replace(/(['"(])\/(sw\.js|manifest\.webmanifest)(['")?])/g, `$1${base}$2$3`);
+      .replace(/(['"`(])\/(assets|icons|crystal-heart)\//g, `$1${base}$2/`)
+      .replace(/(['"`(])\/(sw\.js|manifest\.webmanifest)(['"`)?])/g, `$1${base}$2$3`);
 
   return {
     name: 'vinclub-subpath-public-assets',
