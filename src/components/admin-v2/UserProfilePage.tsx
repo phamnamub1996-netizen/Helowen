@@ -21,6 +21,7 @@ import {
   Phone,
   Plus,
   Printer,
+  KeyRound,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -58,6 +59,7 @@ interface UserProfilePageProps {
     reason: string,
   ) => Promise<void> | void;
   onToggleAccountLock: (userId: string, locked: boolean) => Promise<void> | void;
+  onResetPassword?: (userId: string, password: string) => Promise<{ ok: boolean; error?: string }> | void;
   onDeleteUser?: (userId: string) => Promise<boolean> | boolean;
   onToggleKyc: (userId: string, approve: boolean) => Promise<void> | void;
   onUpdateUserTier: (userId: string, tier: CardTier | 'auto') => Promise<void> | void;
@@ -101,6 +103,7 @@ export function UserProfilePage({
   onSaveAdminNote,
   onAdjustBalance,
   onToggleAccountLock,
+  onResetPassword,
   onDeleteUser,
   onToggleKyc,
   onUpdateUserTier,
@@ -149,6 +152,10 @@ export function UserProfilePage({
   const [showKycImages, setShowKycImages] = useState(kyc?.status === 'pending');
   const [zoomImageUrl, setZoomImageUrl] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [passwordSheetOpen, setPasswordSheetOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
 
   const formatBalanceVnd = (amount: number) =>
     `${new Intl.NumberFormat('vi-VN').format(amount)} đ`;
@@ -204,6 +211,33 @@ export function UserProfilePage({
     setBusyAction(true);
     try {
       await onToggleAccountLock(conversation.id, !accountDisabled);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResetPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!onResetPassword || busyAction) return;
+    setPasswordError(null);
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      setPasswordError(isVi ? 'Mật khẩu phải gồm từ 6 đến 128 ký tự.' : 'Password must be 6–128 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError(isVi ? 'Mật khẩu xác nhận chưa trùng khớp.' : 'Password confirmation does not match.');
+      return;
+    }
+    setBusyAction(true);
+    try {
+      const result = await onResetPassword(conversation.id, newPassword);
+      if (result && typeof result === 'object' && result.ok === false) {
+        setPasswordError(result.error || (isVi ? 'Không thể đổi mật khẩu.' : 'Could not reset password.'));
+        return;
+      }
+      setPasswordSheetOpen(false);
+      setNewPassword('');
+      setConfirmPassword('');
     } finally {
       setBusyAction(false);
     }
@@ -569,9 +603,9 @@ export function UserProfilePage({
             )}
           </div>
 
-          {/* 4 Compact Action Buttons: Cộng, Trừ, Vô hiệu hóa, Xóa */}
+          {/* Account Action Buttons */}
           <div className="space-y-2.5">
-            <div className={`grid gap-2.5 ${onDeleteUser ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'}`}>
+            <div className={`grid gap-2.5 ${onDeleteUser ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2 sm:grid-cols-4'}`}>
               <button
                 type="button"
                 data-user-hook="balance_add"
@@ -629,6 +663,24 @@ export function UserProfilePage({
                       : 'Disable'}
                 </span>
               </button>
+
+              {onResetPassword && (
+                <button
+                  type="button"
+                  data-user-hook="account_reset_password"
+                  disabled={busyAction}
+                  onClick={() => {
+                    setPasswordError(null);
+                    setNewPassword('');
+                    setConfirmPassword('');
+                    setPasswordSheetOpen(true);
+                  }}
+                  className="min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer touch-manipulation whitespace-nowrap bg-[#252642] hover:bg-[#2E3054] border border-[#7D75FF]/35 text-[#9B96FF]"
+                >
+                  <KeyRound className="w-4 h-4 shrink-0" />
+                  <span>{isVi ? 'Đổi mật khẩu' : 'Reset Password'}</span>
+                </button>
+              )}
 
               {onDeleteUser && (
                 <button
@@ -1469,6 +1521,81 @@ export function UserProfilePage({
             onClick={(e) => e.stopPropagation()}
             className="max-w-full max-h-[85dvh] rounded-2xl object-contain shadow-2xl"
           />
+        </div>
+      )}
+
+      {/* Reset Password Sheet */}
+      {passwordSheetOpen && onResetPassword && (
+        <div
+          className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label={isVi ? 'Đổi mật khẩu người dùng' : 'Reset user password'}
+          onClick={() => {
+            if (!busyAction) setPasswordSheetOpen(false);
+          }}
+        >
+          <form
+            onSubmit={(e) => void handleResetPassword(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-t-[28px] sm:rounded-[24px] bg-[#21223B] border border-[#7D75FF]/35 p-5 space-y-4 shadow-2xl animate-scale-up"
+          >
+            <div className="flex items-start gap-3">
+              <span className="w-11 h-11 rounded-2xl bg-[#7D75FF]/20 text-[#9B96FF] flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-base font-bold text-white">
+                  {isVi ? 'Đổi mật khẩu người dùng' : 'Reset user password'}
+                </h3>
+                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                  {isVi
+                    ? 'Mật khẩu được cập nhật trên hệ thống xác thực và có hiệu lực trên mọi thiết bị khi đăng nhập lại.'
+                    : 'The password is updated in the auth system and applies on every device at next sign-in.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPasswordSheetOpen(false)}
+                className="w-8 h-8 rounded-lg bg-white/10 text-slate-300 flex items-center justify-center cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <input
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder={isVi ? 'Mật khẩu mới (tối thiểu 6 ký tự)' : 'New password (6+ characters)'}
+                className="w-full h-11 px-3.5 rounded-xl bg-[#191930] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#7D75FF]"
+              />
+              <input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder={isVi ? 'Xác nhận mật khẩu mới' : 'Confirm new password'}
+                className="w-full h-11 px-3.5 rounded-xl bg-[#191930] border border-white/10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-[#7D75FF]"
+              />
+              {passwordError && (
+                <p className="text-xs text-[#F46B5B]">{passwordError}</p>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyAction || !newPassword || !confirmPassword}
+              className="w-full min-h-[46px] rounded-xl bg-[#584CF4] hover:bg-[#665BFF] disabled:opacity-50 text-sm font-bold text-white cursor-pointer"
+            >
+              {busyAction
+                ? isVi ? 'Đang cập nhật...' : 'Updating...'
+                : isVi ? 'Cập nhật mật khẩu' : 'Update password'}
+            </button>
+          </form>
         </div>
       )}
 

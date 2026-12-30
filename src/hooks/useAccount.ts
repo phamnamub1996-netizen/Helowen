@@ -133,6 +133,7 @@ import {
   fetchServerWheelState,
   rejectKycViaServer,
   rejectPointRequestViaServer,
+  resetUserPasswordViaServer,
   spinServerWheel,
   updateUserTierViaServer,
 } from '../lib/serverOpsApi';
@@ -6661,6 +6662,50 @@ export function useAccount() {
         });
 
         return { ok: true, synced, clearedBeforeMs };
+      },
+
+      resetUserPassword: async (
+        userId: string,
+        password: string,
+      ): Promise<{ ok: boolean; synced: boolean; error?: string }> => {
+        const target = sharedRef.current.users.find((u) => u.id === userId);
+        if (!target) {
+          return { ok: false, synced: false, error: 'Không tìm thấy tài khoản người dùng.' };
+        }
+        if (password.length < 6 || password.length > 128) {
+          return {
+            ok: false,
+            synced: false,
+            error: 'Mật khẩu phải gồm từ 6 đến 128 ký tự.',
+          };
+        }
+        if (!isFirebaseAdmin) {
+          return {
+            ok: false,
+            synced: false,
+            error: 'Phiên Quản trị chưa được xác thực để thực hiện thao tác này.',
+          };
+        }
+
+        try {
+          await resetUserPasswordViaServer(userId, password);
+          recordAdminAudit({
+            action: 'reset_password',
+            targetUserId: userId,
+            targetLabel: target.fullName,
+            summary: 'Đổi mật khẩu hội viên và buộc đăng nhập lại trên mọi thiết bị',
+          });
+          return { ok: true, synced: true };
+        } catch (error) {
+          return {
+            ok: false,
+            synced: false,
+            error:
+              error instanceof ServerOpsError
+                ? error.message
+                : 'Không thể đổi mật khẩu người dùng.',
+          };
+        }
       },
 
       deleteUser: async (

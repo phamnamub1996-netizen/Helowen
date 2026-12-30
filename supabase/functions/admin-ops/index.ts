@@ -96,6 +96,63 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // 1b. POST /admin-ops/users/:id/password
+    //    Đổi mật khẩu trực tiếp trong Supabase Auth và ghi audit mà không lưu plaintext.
+    const passwordMatch = subPath.match(/^users\/([^/]+)\/password$/);
+    if (passwordMatch && req.method === 'POST') {
+      const target = await resolveUserByAnyId(supabase, passwordMatch[1]);
+      if (!target) {
+        return jsonResponse(req, 404, { ok: false, error: 'Không tìm thấy hội viên.' });
+      }
+      if (!target.auth_user_id) {
+        return jsonResponse(req, 400, {
+          ok: false,
+          error: 'Tài khoản chưa liên kết Supabase Auth. Không thể đổi mật khẩu.',
+        });
+      }
+      if (target.auth_user_id === caller.id) {
+        return jsonResponse(req, 400, {
+          ok: false,
+          error: 'Vui lòng dùng mục đổi mật khẩu cá nhân cho tài khoản đang đăng nhập.',
+        });
+      }
+
+      const body = (await req.json().catch(() => ({}))) as { password?: string };
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (password.length < 6 || password.length > 128) {
+        return jsonResponse(req, 400, {
+          ok: false,
+          error: 'Mật khẩu phải gồm từ 6 đến 128 ký tự.',
+        });
+      }
+
+      const { error: passwordError } =
+        await supabase.auth.admin.updateUserById(target.auth_user_id, { password });
+      if (passwordError) {
+        console.error('auth.admin.updateUserById failed:', passwordError.message);
+        return jsonResponse(req, 500, {
+          ok: false,
+          error: 'Không thể cập nhật mật khẩu trên hệ thống xác thực.',
+        });
+      }
+
+      await supabase.from('admin_audit_logs').insert({
+        audit_key: `audit_password_${target.id}_${Date.now()}`,
+        action: 'reset_password',
+        actor_auth_id: caller.id,
+        actor_email: caller.email,
+        target_user_id: target.id,
+        target_uid_snapshot: target.uid,
+        target_label: target.display_name ?? target.email,
+        summary: 'Quản trị viên đổi mật khẩu hội viên trên Supabase Auth.',
+      });
+
+      return jsonResponse(req, 200, {
+        ok: true,
+        uid: target.uid,
+      });
+    }
+
     // 2. POST /admin-ops/transactions/:txId/transition
     //    Hỗ trợ cả numeric ID hoặc tx_key để tương thích 1:1 với frontend.
     const txMatch = subPath.match(/^transactions\/([^/]+)\/transition$/);
