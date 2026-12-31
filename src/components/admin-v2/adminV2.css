@@ -7,6 +7,8 @@
   --admin-font-serif: 'Lora', 'Times New Roman', Georgia, serif;
   --admin-font-mono: 'JetBrains Mono', ui-monospace, monospace;
   font-family: var(--admin-font-sans);
+  height: var(--app-height, 100dvh);
+  min-height: 100dvh;
   background-color: #191930;
   background-image:
     radial-gradient(circle at 22% 0%, rgba(92, 76, 244, 0.18) 0%, transparent 42%),
@@ -34,6 +36,15 @@
 
 .admin-v2-root .pb-safe {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.admin-v2-root .pt-safe {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+
+.admin-v2-root .px-safe {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
 }
 
 @keyframes adminV2SheetUp {

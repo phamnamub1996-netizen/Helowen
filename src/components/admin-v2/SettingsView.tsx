@@ -37,6 +37,7 @@ import {
   USER_SYNC_PROTOCOL,
   type UserSyncConnectorConfig,
 } from '../../services/userSyncBridge';
+import { AdminPwaInstallButton } from './AdminPwaInstallButton';
 
 interface SettingsViewProps {
   language: AppLanguage;
@@ -57,6 +58,7 @@ interface SettingsViewProps {
   onConnectGoogleAdmin: () => Promise<void> | void;
   onSwitchToMemberApp: () => void;
   onLogout?: () => void;
+  onNotify?: (text: string) => void;
 }
 
 export function SettingsView({
@@ -78,6 +80,7 @@ export function SettingsView({
   onConnectGoogleAdmin,
   onSwitchToMemberApp,
   onLogout,
+  onNotify,
 }: SettingsViewProps) {
   const t = COPY[language];
   const isVi = language === 'vi';
@@ -314,7 +317,7 @@ export function SettingsView({
                     : 'bg-amber-500/20 text-amber-300'
                 }`}
               >
-                {isFirebaseAdmin ? 'Firebase Realtime' : 'Phiên Quản trị'}
+                {isFirebaseAdmin ? 'Supabase Realtime' : 'Đồng bộ liên tab'}
               </span>
             </div>
             <p className="text-xs text-slate-400">{t.adminRole}</p>
@@ -336,6 +339,9 @@ export function SettingsView({
           </button>
         )}
       </div>
+
+      {/* Mobile App Install (Android & iPhone PWA) */}
+      <AdminPwaInstallButton variant="card" language={language} onNotify={onNotify} />
 
       {/* Referral Codes Config (e.g. V-ECU) */}
       <div className="rounded-[24px] bg-[#252642] p-4 sm:p-5 space-y-3.5">
@@ -456,8 +462,8 @@ export function SettingsView({
             </div>
             <p className="text-xs text-slate-400">
               {isVi
-                ? 'Đã kết nối trực tiếp với ứng dụng hội viên VinClub qua Firebase Realtime + BroadcastChannel.'
-                : 'Connected live to the VinClub member app via Firebase Realtime + BroadcastChannel.'}
+                ? 'Đã kết nối trực tiếp với ứng dụng hội viên VinClub qua Supabase Realtime + BroadcastChannel.'
+                : 'Connected live to the VinClub member app via Supabase Realtime + BroadcastChannel.'}
             </p>
           </div>
           <button

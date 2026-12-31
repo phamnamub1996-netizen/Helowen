@@ -273,8 +273,8 @@ export function PropertyFormSheet({
       subtitle={
         isFirebaseAdmin
           ? isVi
-            ? 'Lưu trực tiếp vào Firestore & đồng bộ ngay tới ứng dụng hội viên'
-            : 'Saves live to Firestore and syncs immediately to member app'
+            ? 'Lưu trực tiếp lên hệ thống & đồng bộ tức thì tới ứng dụng hội viên'
+            : 'Saves live to Supabase Realtime and syncs immediately to member app'
           : isVi
             ? 'Đang ở chế độ nội bộ — kết nối Google Admin để đồng bộ mọi máy'
             : 'Local admin mode — connect Google Admin to sync across devices'
@@ -335,7 +335,7 @@ export function PropertyFormSheet({
             aria-hidden="true"
           />
           <p className="text-xs font-semibold text-slate-300 mb-2">
-            {isVi ? 'Ảnh đại diện gói dự án (tự nén chuẩn Firestore)' : 'Project Photo'}
+            {isVi ? 'Ảnh đại diện gói dự án (tự nén tốc độ cao)' : 'Project Photo'}
           </p>
           <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1 touch-pan-x">
             <button

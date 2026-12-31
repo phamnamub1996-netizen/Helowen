@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ExternalLink,
   LayoutGrid,
   LayoutList,
   Play,
@@ -7,9 +8,11 @@ import {
   QrCode,
   Search,
   SlidersHorizontal,
+  Wallet,
   X,
 } from 'lucide-react';
 import type { Account } from '../../hooks/useAccount';
+import { MEMBER_ROUTE_PATH } from '../../lib/appRoute';
 import { formatVnd } from '../../lib/format';
 import { sendSystemPushNotification } from '../../lib/pwaPush';
 import { playSoftNotificationChime } from '../../lib/soundAlert';
@@ -22,6 +25,7 @@ import {
 import type { CardTier, CskhChatImage, InvestmentProjectInput, ReferralConfig } from '../../types';
 import './adminV2.css';
 import { AdminAuthGate } from './AdminAuthGate';
+import { AdminPwaInstallButton } from './AdminPwaInstallButton';
 import { BottomNav } from './BottomNav';
 import { CategoryBar } from './CategoryBar';
 import { FilterSheet } from './FilterSheet';
@@ -48,6 +52,7 @@ import {
   UpcomingProjectNoticeModal,
   type UpcomingProjectNoticePayload,
 } from './UpcomingProjectNoticeModal';
+import { LivePendingOpsPanel, QuickBalanceAdjustModal } from './LiveOpsControlBar';
 import { createRealtimeNotificationDoc } from '../../lib/firestoreSync';
 import type {
   AdminNotification,
@@ -234,6 +239,8 @@ export default function AdminPortalV2({
   const [studioProperty, setStudioProperty] = useState<PropertyItem | null>(null);
   const [upcomingNoticeOpen, setUpcomingNoticeOpen] = useState(false);
   const [upcomingNoticeProperty, setUpcomingNoticeProperty] = useState<PropertyItem | null>(null);
+  const [balanceModalOpen, setBalanceModalOpen] = useState(false);
+  const [balanceModalUserId, setBalanceModalUserId] = useState<string | null>(null);
   const [interestBusy, setInterestBusy] = useState(false);
   const [qrActionRequest, setQrActionRequest] = useState<QrStudioActionRequest | null>(null);
   const [presenceTick, setPresenceTick] = useState(() => Date.now());
@@ -650,6 +657,7 @@ export default function AdminPortalV2({
   const openPackagesCount = properties.filter((p) => p.status === 'active').length;
   const unreadNotificationsCount = notifications.filter((n) => !n.read).length;
   const newMembersCount = conversations.filter((c) => c.isNewMember).length;
+  const onlineMembersCount = conversations.filter((c) => c.online).length;
 
   const hasActiveAdvancedFilters =
     filters.maxPrice < 500_000_000 ||
@@ -961,8 +969,8 @@ export default function AdminPortalV2({
     }
     onNotify(
       res.synced
-        ? 'Đã xóa cuộc trò chuyện 1 chiều phía người dùng & đồng bộ Firestore. Lịch sử Quản trị viên vẫn được giữ nguyên.'
-        : 'Đã xóa tạm trên thiết bị này (chưa đồng bộ Firestore). Lịch sử Quản trị viên vẫn được giữ nguyên.',
+        ? 'Đã xóa cuộc trò chuyện 1 chiều phía người dùng & đồng bộ thời gian thực. Lịch sử Quản trị viên vẫn được giữ nguyên.'
+        : 'Đã xóa tạm trên thiết bị này. Lịch sử Quản trị viên vẫn được giữ nguyên.',
     );
     return true;
   };
@@ -995,7 +1003,7 @@ export default function AdminPortalV2({
     );
     onNotify(
       `Đã xóa người dùng "${res.deletedName || userId}" khỏi ứng dụng${
-        res.synced ? ' & đồng bộ Firestore' : ''
+        res.synced ? ' & đồng bộ thời gian thực' : ''
       }`,
     );
     return true;
@@ -1362,19 +1370,68 @@ export default function AdminPortalV2({
       />
 
       {/* Main Scrollable Workspace */}
-      <main ref={mainScrollRef} className="flex-1 min-w-0 overflow-y-auto overscroll-contain pb-28 lg:pb-10">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] sm:pt-7 space-y-6">
+      <main ref={mainScrollRef} className="flex-1 min-w-0 overflow-y-auto overscroll-contain pb-[calc(7rem+env(safe-area-inset-bottom))] lg:pb-10">
+        <div className="max-w-6xl mx-auto px-4 px-safe sm:px-6 lg:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.25rem)] sm:pt-7 space-y-6">
           {/* Top Greeting Header (hidden on dedicated QR page for clean sub-page focus) */}
           {activeTab !== 'qr' && (
-            <header className="flex items-center justify-between gap-4">
+            <header className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-slate-300/90">{t.greeting}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-medium text-slate-300/90">{t.greeting}</p>
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#1BB97D]/15 border border-[#1BB97D]/30 px-2 py-0.5 text-[10.5px] font-bold text-[#1BB97D]">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#1BB97D]" />
+                    <span>
+                      {account.isFirebaseAdmin
+                        ? 'Supabase Realtime'
+                        : isVi
+                          ? 'Đồng bộ liên tab'
+                          : 'Live Tab Sync'}
+                    </span>
+                    {onlineMembersCount > 0 && (
+                      <span className="font-mono text-white/90">· {onlineMembersCount} online</span>
+                    )}
+                  </span>
+                </div>
                 <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white truncate">
                   {ADMIN_NAME}
                 </h1>
               </div>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBalanceModalUserId(admin.users[0]?.id ?? null);
+                    setBalanceModalOpen(true);
+                  }}
+                  title={isVi ? 'Cộng / Trừ tiền nhanh' : 'Quick Balance'}
+                  className="h-11 px-3 rounded-2xl bg-[#1BB97D]/15 hover:bg-[#1BB97D]/25 border border-[#1BB97D]/35 text-[#1BB97D] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                >
+                  <Wallet className="w-4 h-4" />
+                  <span className="hidden sm:inline">
+                    {isVi ? 'Cộng / Trừ tiền' : 'Balance'}
+                  </span>
+                </button>
+
+                <AdminPwaInstallButton
+                  variant="compact"
+                  language={language}
+                  onNotify={onNotify}
+                />
+
+                <a
+                  href={MEMBER_ROUTE_PATH}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={isVi ? 'Mở trang Hội viên ở tab mới' : 'Open Member App in new tab'}
+                  className="h-11 px-3 rounded-2xl bg-[#252642] hover:bg-[#313358] border border-white/10 text-slate-200 hover:text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <ExternalLink className="w-4 h-4 text-[#38BDF8]" />
+                  <span className="hidden md:inline">
+                    {isVi ? 'Trang Hội viên' : 'Member App'}
+                  </span>
+                </a>
+
                 <button
                   type="button"
                   onClick={() => handleOpenQrStudio()}
@@ -1473,6 +1530,22 @@ export default function AdminPortalV2({
           {/* HOME TAB */}
           {activeTab === 'home' && (
             <div className="space-y-6">
+              {/* Live Deposit / Withdraw Approval Queue & Quick Balance Ops */}
+              <LivePendingOpsPanel
+                users={admin.users}
+                language={language}
+                onApproveTx={handleApproveTx}
+                onRejectTx={handleRejectTx}
+                onOpenChat={(userId) => {
+                  setActiveTab('messages');
+                  handleSelectConversation(userId);
+                }}
+                onOpenBalanceModal={(userId) => {
+                  setBalanceModalUserId(userId ?? admin.users[0]?.id ?? null);
+                  setBalanceModalOpen(true);
+                }}
+              />
+
               {/* Search + Filters Row */}
               <div className="flex items-center gap-3">
                 <div className="flex-1 min-w-0 h-[52px] rounded-[16px] bg-[#272846] px-4 flex items-center gap-3 focus-within:ring-2 focus-within:ring-[#584CF4]">
@@ -1600,6 +1673,13 @@ export default function AdminPortalV2({
                             language={language}
                             onSelect={(p) => setSelectedPropertyId(p.id)}
                             onToggleSave={handleToggleSave}
+                            onQuickToggleStatus={(p) =>
+                              void handleChangeStatus(
+                                p.id,
+                                p.status === 'active' || p.status === 'rented' ? 'draft' : 'active',
+                              )
+                            }
+                            onQuickEdit={openEditForm}
                           />
                         ))}
                       </div>
@@ -1625,6 +1705,13 @@ export default function AdminPortalV2({
                               language={language}
                               onSelect={(p) => setSelectedPropertyId(p.id)}
                               onToggleSave={handleToggleSave}
+                              onQuickToggleStatus={(p) =>
+                                void handleChangeStatus(
+                                  p.id,
+                                  p.status === 'active' || p.status === 'rented' ? 'draft' : 'active',
+                                )
+                              }
+                              onQuickEdit={openEditForm}
                             />
                           ))}
                         </div>
@@ -1642,6 +1729,13 @@ export default function AdminPortalV2({
                           language={language}
                           onSelect={(p) => setSelectedPropertyId(p.id)}
                           onToggleSave={handleToggleSave}
+                          onQuickToggleStatus={(p) =>
+                            void handleChangeStatus(
+                              p.id,
+                              p.status === 'active' || p.status === 'rented' ? 'draft' : 'active',
+                            )
+                          }
+                          onQuickEdit={openEditForm}
                         />
                       ))}
                     </div>
@@ -1761,6 +1855,7 @@ export default function AdminPortalV2({
               onConnectGoogleAdmin={handleConnectGoogleAdmin}
               onSwitchToMemberApp={onClose}
               onLogout={onLogout}
+              onNotify={onNotify}
             />
           )}
         </div>
@@ -1847,6 +1942,15 @@ export default function AdminPortalV2({
         onClose={() => setUpcomingNoticeOpen(false)}
         onSend={handleSendUpcomingProjectNotice}
         language={language}
+      />
+
+      <QuickBalanceAdjustModal
+        open={balanceModalOpen}
+        initialUserId={balanceModalUserId}
+        users={admin.users}
+        language={language}
+        onClose={() => setBalanceModalOpen(false)}
+        onSubmit={handleAdjustBalance}
       />
     </div>
   );

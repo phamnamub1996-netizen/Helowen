@@ -17,6 +17,7 @@ import BottomNav from './components/BottomNav.jsx';
 import DraggableCskhFab from './components/DraggableCskhFab.jsx';
 import AuthPortal from './components/AuthPortal';
 import HomeSearchBar from './components/HomeSearchBar';
+import PwaInstallPushBar from './components/PwaInstallPushBar';
 import { SupportChatWidget } from './components/SupportChatWidget';
 import {
   NotificationDropdown,
@@ -25,6 +26,7 @@ import {
 import { useAccount } from './hooks/useAccount';
 import { useLiveAppSync } from './hooks/useLiveAppSync';
 import { useMemberSyncBridge } from './hooks/useMemberSyncBridge';
+import { useMobileViewport } from './hooks/useMobileViewport';
 import { useVinClubNotifications } from './hooks/useVinClubNotifications';
 import {
   getCurrentAppRoute,
@@ -187,6 +189,7 @@ function MemberRouteLoadingFallback() {
 export default function App() {
   const [toast, setToast] = useState(null);
   const liveSync = useLiveAppSync();
+  const mobileViewport = useMobileViewport();
   const account = useAccount();
   const { member } = account;
   const [tab, setTab] = useState('home');
@@ -760,7 +763,7 @@ export default function App() {
           tier: member.tier,
         } : null}
       />}
-      <div className="fixed inset-0 w-full overflow-hidden bg-canvas font-sans text-ink">
+      <div className="fixed inset-0 h-[var(--app-height,100dvh)] w-full overflow-hidden bg-canvas font-sans text-ink">
         {mapsQuotaExceeded && (
           <div className="sticky top-0 z-[95] border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-xs text-amber-900 shadow-sm md:text-sm">
             <span>
@@ -777,8 +780,8 @@ export default function App() {
             </span>
           </div>
         )}
-        {!account.isRealtimeOnline && (
-          <div className="sticky top-0 z-[94] border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 shadow-xs">
+        {(!account.isRealtimeOnline || !mobileViewport.isOnline) && (
+          <div className="sticky top-0 z-[94] border-b border-amber-200 bg-amber-50 px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 text-center text-xs font-medium text-amber-900 shadow-xs">
             Mất kết nối mạng — mọi thay đổi sẽ tự động đồng bộ thời gian thực ngay khi kết nối lại.
           </div>
         )}
@@ -907,6 +910,7 @@ export default function App() {
                 }}
                 onOpenChat={openChat}
               />
+              <PwaInstallPushBar variant="banner" onNotify={notify} />
             </main>
           ) : (
             <RouteSectionErrorBoundary onRecover={() => setTab('home')}>

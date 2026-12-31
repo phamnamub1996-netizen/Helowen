@@ -434,3 +434,87 @@ export async function appendSignedContractIdsSelf(contractIds: string[]): Promis
   });
   return !error;
 }
+
+export async function submitDepositRequestSelf(params: {
+  txKey: string;
+  txCode: string;
+  amountVnd: number;
+  channel?: string;
+  note?: string;
+  receiptPath?: string;
+}): Promise<{ txId: number; txCode: string; status: string } | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client.rpc('submit_deposit_request_self', {
+    p_tx_key: params.txKey,
+    p_tx_code: params.txCode,
+    p_amount_vnd: Math.floor(Math.abs(params.amountVnd)),
+    p_channel: params.channel ?? 'Chuyển khoản ngân hàng',
+    p_note: params.note ?? null,
+    p_receipt_path: params.receiptPath ?? null,
+  });
+  if (error) throw new Error(error.message);
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    txId: Number(row.tx_id ?? 0),
+    txCode: String(row.tx_code ?? params.txCode),
+    status: String(row.status ?? 'pending'),
+  };
+}
+
+export async function markDirectMessageReadSelf(msgKey: string): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || !msgKey) return false;
+  const { error } = await client.rpc('mark_direct_message_read_self', {
+    p_msg_key: msgKey,
+  });
+  return !error;
+}
+
+export async function signDirectMessageContractSelf(params: {
+  msgKey: string;
+  signerName: string;
+  signaturePath: string;
+}): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || !params.msgKey) return false;
+  const { error } = await client.rpc('sign_direct_message_contract_self', {
+    p_msg_key: params.msgKey,
+    p_signer_name: params.signerName,
+    p_signature_path: params.signaturePath,
+  });
+  if (error) throw new Error(error.message);
+  return true;
+}
+
+export async function fetchSupabaseAppSettings(): Promise<Record<string, Record<string, unknown>>> {
+  const client = getSupabaseClient();
+  if (!client) return {};
+  const { data, error } = await client
+    .from('app_settings')
+    .select('setting_key, value');
+  if (error || !Array.isArray(data)) return {};
+  const map: Record<string, Record<string, unknown>> = {};
+  for (const row of data) {
+    if (row && typeof row.setting_key === 'string' && row.value && typeof row.value === 'object') {
+      map[row.setting_key] = row.value as Record<string, unknown>;
+    }
+  }
+  return map;
+}
+
+export async function fetchSupabaseDirectMessages(limitCount = 80) {
+  const client = getSupabaseClient();
+  if (!client) return [];
+  const { data, error } = await client
+    .from('direct_messages')
+    .select(
+      'id, msg_key, kind, target_user_id, target_scope, sender, title, body, image_url, event_type, project_key, project_name, requires_signature, contract_status, contract_code, signed_at, signed_by_name, signature_path, read_by_user_ids, created_at',
+    )
+    .order('created_at', { ascending: false })
+    .limit(limitCount);
+  if (error) return [];
+  return data ?? [];
+}
+

@@ -526,7 +526,7 @@ export default function CskhPage({
 
       <form
         onSubmit={handleSubmit}
-        className="shrink-0 bg-white px-3 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6"
+        className="shrink-0 bg-white px-3 pt-2.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] mb-[var(--keyboard-height,0px)] sm:px-6"
       >
         <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
           <input
@@ -543,7 +543,7 @@ export default function CskhPage({
             aria-label="Chọn hình ảnh để gửi"
             disabled={sending || attachments.length >= MAX_IMAGES}
             onClick={() => fileInputRef.current?.click()}
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-canvas text-brand transition hover:bg-mint active:scale-95 disabled:opacity-40 sm:size-11"
+            className="grid size-11 shrink-0 place-items-center rounded-full bg-canvas text-brand transition hover:bg-mint active:scale-95 disabled:opacity-40"
           >
             <ImagePlus size={19} strokeWidth={1.85} />
           </button>
@@ -553,14 +553,14 @@ export default function CskhPage({
             onChange={(event) => setDraft(event.target.value)}
             aria-label="Nội dung tin nhắn"
             placeholder="Nhập tin nhắn hoặc đính kèm ảnh"
-            className="h-10 min-w-0 flex-1 rounded-full bg-canvas px-3.5 text-[15px] text-ink placeholder:text-muted sm:h-11 sm:px-4"
+            className="h-11 min-w-0 flex-1 rounded-full bg-canvas px-3.5 text-[16px] text-ink placeholder:text-muted sm:px-4 sm:text-[15px]"
           />
 
           <button
             type="submit"
             aria-label="Gửi"
             disabled={!canSend}
-            className="grid size-10 shrink-0 place-items-center rounded-full bg-brand text-white transition active:scale-95 disabled:opacity-40 sm:size-11"
+            className="grid size-11 shrink-0 place-items-center rounded-full bg-brand text-white transition active:scale-95 disabled:opacity-40"
           >
             <Send size={18} strokeWidth={1.75} />
           </button>

@@ -153,6 +153,59 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // 1c. POST /admin-ops/users/:id/adjust-balance
+    //    Cộng/trừ số dư VNĐ nguyên tử qua RPC admin_adjust_balance_atomic (khóa FOR UPDATE + sổ cái bất biến + thông báo realtime)
+    const adjustMatch = subPath.match(/^users\/([^/]+)\/adjust-balance$/);
+    if (adjustMatch && req.method === 'POST') {
+      const target = await resolveUserByAnyId(supabase, adjustMatch[1]);
+      if (!target) {
+        return jsonResponse(req, 404, { ok: false, error: 'Không tìm thấy hội viên.' });
+      }
+
+      const body = (await req.json().catch(() => ({}))) as {
+        deltaVnd?: number;
+        reason?: string;
+      };
+      const rawDelta = Number(body.deltaVnd);
+      if (
+        !Number.isFinite(rawDelta) ||
+        Math.round(rawDelta) === 0 ||
+        Math.abs(Math.round(rawDelta)) > 1_000_000_000_000
+      ) {
+        return jsonResponse(req, 400, {
+          ok: false,
+          error: 'Số tiền điều chỉnh không hợp lệ.',
+        });
+      }
+
+      const deltaVnd = Math.round(rawDelta);
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim().length > 0
+          ? body.reason.trim().slice(0, 300)
+          : deltaVnd > 0
+            ? 'Quản trị viên cộng tiền trực tiếp'
+            : 'Quản trị viên khấu trừ số dư';
+
+      const { data, error } = await supabase.rpc('admin_adjust_balance_atomic', {
+        p_target_user_id: target.id,
+        p_delta_vnd: deltaVnd,
+        p_reason: reason,
+        p_actor_auth_id: caller.id,
+        p_actor_email: caller.email,
+      });
+
+      if (error) {
+        return jsonResponse(req, 400, { ok: false, error: error.message });
+      }
+
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+      return jsonResponse(req, 200, {
+        ok: true,
+        uid: target.uid,
+        result: row ?? {},
+      });
+    }
+
     // 2. POST /admin-ops/transactions/:txId/transition
     //    Hỗ trợ cả numeric ID hoặc tx_key để tương thích 1:1 với frontend.
     const txMatch = subPath.match(/^transactions\/([^/]+)\/transition$/);
@@ -182,6 +235,12 @@ Deno.serve(async (req: Request) => {
         });
       }
 
+      const { data: txMeta } = await supabase
+        .from('transactions')
+        .select('id, user_id, kind, amount_vnd, tx_code')
+        .eq('id', txIdNum)
+        .maybeSingle();
+
       const { data, error } = await supabase.rpc('transition_transaction_status', {
         p_tx_id: txIdNum,
         p_next_status: nextStatus,
@@ -193,7 +252,40 @@ Deno.serve(async (req: Request) => {
       if (error) {
         return jsonResponse(req, 400, { ok: false, error: error.message });
       }
-      const row = Array.isArray(data) ? data[0] : data;
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+
+      // Phát thông báo thời gian thực vào bảng notifications để ứng dụng hội viên nhận toast tức thì
+      if (txMeta && (nextStatus === 'verified' || nextStatus === 'rejected')) {
+        const isDeposit = txMeta.kind === 'deposit';
+        const absAmt = Math.abs(Number(txMeta.amount_vnd ?? 0));
+        const balAfter = Number(row?.balance_after ?? 0);
+        const approved = nextStatus === 'verified';
+        const cleanReason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+        const notifTitle = approved
+          ? isDeposit
+            ? 'Nạp tiền đã được phê duyệt'
+            : 'Rút tiền đã được phê duyệt'
+          : isDeposit
+            ? 'Yêu cầu nạp tiền bị từ chối'
+            : 'Yêu cầu rút tiền bị từ chối (Đã hoàn số dư)';
+        const notifBody = approved
+          ? `Giao dịch ${txMeta.tx_code ?? `#${txIdNum}`} (${absAmt.toLocaleString('vi-VN')} đ) đã hoàn tất. Số dư mới: ${balAfter.toLocaleString('vi-VN')} đ.`
+          : `Giao dịch ${txMeta.tx_code ?? `#${txIdNum}`} không được duyệt.${cleanReason ? ` Lý do: ${cleanReason}` : ''} Số dư hiện tại: ${balAfter.toLocaleString('vi-VN')} đ.`;
+
+        await supabase.from('notifications').insert({
+          notif_key: `ntf_tx_${txIdNum}_${nextStatus}_${Date.now()}`,
+          user_id: txMeta.user_id,
+          target_scope: 'user',
+          type: approved ? (isDeposit ? 'in' : 'out') : isDeposit ? 'system' : 'in',
+          title: notifTitle,
+          content: notifBody,
+          amount_text: `${approved && isDeposit ? '+' : !approved && !isDeposit ? '+' : '-'}${absAmt.toLocaleString('vi-VN')} đ`,
+          balance_text: `${balAfter.toLocaleString('vi-VN')} đ`,
+          badge_text: approved ? 'Đã duyệt' : 'Từ chối',
+          is_read: false,
+        });
+      }
+
       return jsonResponse(req, 200, { ok: true, result: row });
     }
 

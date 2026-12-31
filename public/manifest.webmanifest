@@ -6,10 +6,12 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#1e2024",
-  "theme_color": "#1e2024",
+  "orientation": "any",
+  "background_color": "#edf8fa",
+  "theme_color": "#083a56",
   "lang": "vi",
+  "dir": "ltr",
+  "categories": ["finance", "lifestyle"],
   "icons": [
     {
       "src": "/icons/favicon-64.png",
@@ -34,6 +36,32 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "CSKH 24/7",
+      "short_name": "CSKH",
+      "url": "/?open=cskh",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Thông báo",
+      "short_name": "Thông báo",
+      "url": "/?open=notifications",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

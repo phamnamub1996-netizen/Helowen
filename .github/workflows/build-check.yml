@@ -41,6 +41,9 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: Run automated test suite
+        run: npm test
+
       - name: Build production bundle
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
@@ -56,6 +59,10 @@ jobs:
             echo "::error::Build failed: dist/index.html is missing or empty."
             exit 1
           fi
+          if [ ! -s dist/admin.html ] || [ ! -s dist/admin/index.html ]; then
+            echo "::error::Build failed: standalone admin entry (dist/admin.html or dist/admin/index.html) is missing."
+            exit 1
+          fi
           if [ ! -s dist/sw.js ] || [ ! -s dist/manifest.webmanifest ]; then
             echo "::error::Build failed: PWA assets (sw.js or manifest.webmanifest) are missing."
             exit 1
@@ -68,4 +75,4 @@ jobs:
             echo "::error::Build failed: JavaScript bundle chunks are missing from dist/assets/."
             exit 1
           fi
-          ls -lh dist/index.html dist/sw.js dist/manifest.webmanifest
+          ls -lh dist/index.html dist/admin.html dist/admin/index.html dist/sw.js dist/manifest.webmanifest

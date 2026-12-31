@@ -18,7 +18,7 @@ function subpathPublicAssetsPlugin(base) {
   const rewriteRootPaths = (text) =>
     text
       .replace(/(['"`(])\/(assets|icons|crystal-heart)\//g, `$1${base}$2/`)
-      .replace(/(['"`(])\/(sw\.js|manifest\.webmanifest)(['"`)?])/g, `$1${base}$2$3`);
+      .replace(/(['"`(])\/(sw\.js|manifest\.webmanifest|admin-manifest\.webmanifest)(['"`)?])/g, `$1${base}$2$3`);
 
   return {
     name: 'vinclub-subpath-public-assets',
@@ -49,10 +49,50 @@ function subpathPublicAssetsPlugin(base) {
       if (fs.existsSync(manifestFile)) {
         const raw = fs.readFileSync(manifestFile, 'utf8');
         const updated = raw
+          .replace(/"id"\s*:\s*"\/"/g, `"id": "${base}"`)
           .replace(/"start_url"\s*:\s*"\/"/g, `"start_url": "${base}"`)
           .replace(/"scope"\s*:\s*"\/"/g, `"scope": "${base}"`)
+          .replace(/"url"\s*:\s*"\/\?/g, `"url": "${base}?`)
           .replace(/"\/(icons|assets)\//g, `"${base}$1/`);
         fs.writeFileSync(manifestFile, updated, 'utf8');
+      }
+      const adminManifestFile = path.join(outDir, 'admin-manifest.webmanifest');
+      if (fs.existsSync(adminManifestFile)) {
+        const raw = fs.readFileSync(adminManifestFile, 'utf8');
+        const updated = raw
+          .replace(/"id"\s*:\s*"\/admin"/g, `"id": "${base}admin"`)
+          .replace(/"start_url"\s*:\s*"\/admin"/g, `"start_url": "${base}admin"`)
+          .replace(/"scope"\s*:\s*"\/"/g, `"scope": "${base}"`)
+          .replace(/"\/(icons|assets)\//g, `"${base}$1/`);
+        fs.writeFileSync(adminManifestFile, updated, 'utf8');
+      }
+    },
+  };
+}
+
+function standaloneAdminRoutePlugin(base) {
+  const adminPrefix = base === '/' ? '/admin' : `${base}admin`;
+
+  return {
+    name: 'vinclub-standalone-admin-route',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        if (!req.url) return next();
+        const [pathname, query] = req.url.split('?');
+        const cleanPath = pathname.replace(/\/+$/, '') || '/';
+        if (cleanPath === '/admin' || cleanPath === adminPrefix) {
+          req.url = `/admin.html${query ? `?${query}` : ''}`;
+        }
+        next();
+      });
+    },
+    writeBundle(options) {
+      const outDir = options.dir || path.resolve(process.cwd(), 'dist');
+      const adminHtml = path.join(outDir, 'admin.html');
+      if (fs.existsSync(adminHtml)) {
+        const adminDir = path.join(outDir, 'admin');
+        fs.mkdirSync(adminDir, { recursive: true });
+        fs.copyFileSync(adminHtml, path.join(adminDir, 'index.html'));
       }
     },
   };
@@ -60,10 +100,19 @@ function subpathPublicAssetsPlugin(base) {
 
 export default defineConfig({
   base: resolvedBase,
-  plugins: [react(), tailwindcss(), subpathPublicAssetsPlugin(resolvedBase)].filter(Boolean),
+  plugins: [
+    react(),
+    tailwindcss(),
+    standaloneAdminRoutePlugin(resolvedBase),
+    subpathPublicAssetsPlugin(resolvedBase),
+  ].filter(Boolean),
   build: {
     assetsInlineLimit: 4096,
     rollupOptions: {
+      input: {
+        main: path.resolve(process.cwd(), 'index.html'),
+        admin: path.resolve(process.cwd(), 'admin.html'),
+      },
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
@@ -97,7 +146,7 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    entries: ['index.html'],
+    entries: ['index.html', 'admin.html'],
     include: ['@supabase/supabase-js'],
     exclude: [
       'firebase-admin',

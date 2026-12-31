@@ -5,6 +5,8 @@ import {
   Clock,
   FileCheck2,
   MapPin,
+  Pencil,
+  Power,
   TrendingUp,
 } from 'lucide-react';
 import type { AppLanguage, PropertyItem } from './types';
@@ -16,6 +18,8 @@ interface CardProps {
   language: AppLanguage;
   onSelect: (property: PropertyItem) => void;
   onToggleSave: (id: string) => void;
+  onQuickToggleStatus?: (property: PropertyItem) => void;
+  onQuickEdit?: (property: PropertyItem) => void;
 }
 
 function PropertyPhoto({
@@ -72,6 +76,8 @@ export function CarouselPropertyCard({
   language,
   onSelect,
   onToggleSave,
+  onQuickToggleStatus,
+  onQuickEdit,
 }: CardProps) {
   const t = COPY[language];
   const durationMinutes = property.vinclub?.durationMinutes ?? property.sqft;
@@ -152,6 +158,49 @@ export function CarouselPropertyCard({
           </span>
         )}
       </div>
+
+      {(onQuickToggleStatus || onQuickEdit) && (
+        <div className="flex items-center gap-2 mt-3 pt-2.5 border-t border-white/8">
+          {onQuickToggleStatus && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickToggleStatus(property);
+              }}
+              className={`flex-1 h-8 px-2.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                isOpen
+                  ? 'bg-[#F46B5B]/15 hover:bg-[#F46B5B]/25 text-[#FF9B8F]'
+                  : 'bg-[#1BB97D]/15 hover:bg-[#1BB97D]/25 text-[#1BB97D]'
+              }`}
+            >
+              <Power className="w-3 h-3" />
+              <span>
+                {isOpen
+                  ? language === 'vi'
+                    ? 'Đóng dự án'
+                    : 'Close'
+                  : language === 'vi'
+                    ? 'Mở dự án'
+                    : 'Open'}
+              </span>
+            </button>
+          )}
+          {onQuickEdit && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickEdit(property);
+              }}
+              className="h-8 px-2.5 rounded-xl bg-[#584CF4]/20 hover:bg-[#584CF4] text-[#A9A2FF] hover:text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+            >
+              <Pencil className="w-3 h-3" />
+              <span>{language === 'vi' ? 'Sửa' : 'Edit'}</span>
+            </button>
+          )}
+        </div>
+      )}
     </article>
   );
 }
@@ -164,10 +213,13 @@ export function FeaturedPropertyRowCard({
   language,
   onSelect,
   onToggleSave,
+  onQuickToggleStatus,
+  onQuickEdit,
 }: CardProps) {
   const t = COPY[language];
   const durationMinutes = property.vinclub?.durationMinutes ?? property.sqft;
   const profitRate = property.vinclub?.profitRate ?? `+${property.beds}%`;
+  const isOpen = property.status === 'active' || property.status === 'rented';
 
   return (
     <article
@@ -220,21 +272,54 @@ export function FeaturedPropertyRowCard({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSave(property.id);
-            }}
-            aria-label="Toggle save project"
-            className="w-9 h-9 -mr-1 rounded-xl flex items-center justify-center text-slate-300 hover:text-white cursor-pointer shrink-0"
-          >
-            <Bookmark
-              className={`w-4 h-4 ${
-                property.saved ? 'fill-[#F46B5B] text-[#F46B5B]' : 'text-slate-400'
-              }`}
-            />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onQuickToggleStatus && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQuickToggleStatus(property);
+                }}
+                title={isOpen ? 'Đóng dự án' : 'Mở dự án'}
+                className={`h-7 px-2 rounded-lg text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                  isOpen
+                    ? 'bg-[#F46B5B]/15 text-[#FF9B8F] hover:bg-[#F46B5B]/25'
+                    : 'bg-[#1BB97D]/15 text-[#1BB97D] hover:bg-[#1BB97D]/25'
+                }`}
+              >
+                <Power className="w-3 h-3" />
+                <span>{isOpen ? (language === 'vi' ? 'Đóng' : 'Close') : (language === 'vi' ? 'Mở' : 'Open')}</span>
+              </button>
+            )}
+            {onQuickEdit && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQuickEdit(property);
+                }}
+                title={language === 'vi' ? 'Sửa thông số dự án' : 'Edit project'}
+                className="w-7 h-7 rounded-lg bg-[#584CF4]/20 hover:bg-[#584CF4] text-[#A9A2FF] hover:text-white inline-flex items-center justify-center cursor-pointer"
+              >
+                <Pencil className="w-3 h-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSave(property.id);
+              }}
+              aria-label="Toggle save project"
+              className="w-8 h-8 -mr-1 rounded-xl flex items-center justify-center text-slate-300 hover:text-white cursor-pointer shrink-0"
+            >
+              <Bookmark
+                className={`w-4 h-4 ${
+                  property.saved ? 'fill-[#F46B5B] text-[#F46B5B]' : 'text-slate-400'
+                }`}
+              />
+            </button>
+          </div>
         </div>
       </div>
     </article>
@@ -249,11 +334,14 @@ export function ShowcasePropertyCard({
   language,
   onSelect,
   onToggleSave,
+  onQuickToggleStatus,
+  onQuickEdit,
 }: CardProps) {
   const t = COPY[language];
   const durationMinutes = property.vinclub?.durationMinutes ?? property.sqft;
   const profitRate = property.vinclub?.profitRate ?? `+${property.beds}%`;
   const brandLabel = property.vinclub?.brand || t.categories[property.category];
+  const isOpen = property.status === 'active' || property.status === 'rented';
 
   return (
     <article
@@ -337,6 +425,49 @@ export function ShowcasePropertyCard({
           {t.statuses[property.status]}
         </span>
       </div>
+
+      {(onQuickToggleStatus || onQuickEdit) && (
+        <div className="flex items-center gap-2.5 mt-3 pt-3 border-t border-white/6">
+          {onQuickToggleStatus && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickToggleStatus(property);
+              }}
+              className={`flex-1 h-9 px-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                isOpen
+                  ? 'bg-[#F46B5B]/15 hover:bg-[#F46B5B]/25 text-[#FF9B8F]'
+                  : 'bg-[#1BB97D]/15 hover:bg-[#1BB97D]/25 text-[#1BB97D]'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>
+                {isOpen
+                  ? language === 'vi'
+                    ? 'Đóng dự án ngay'
+                    : 'Close Project'
+                  : language === 'vi'
+                    ? 'Mở dự án ngay'
+                    : 'Open Project'}
+              </span>
+            </button>
+          )}
+          {onQuickEdit && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onQuickEdit(property);
+              }}
+              className="h-9 px-3.5 rounded-xl bg-[#584CF4]/20 hover:bg-[#584CF4] text-[#A9A2FF] hover:text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>{language === 'vi' ? 'Sửa thông số' : 'Edit Params'}</span>
+            </button>
+          )}
+        </div>
+      )}
     </article>
   );
 }

@@ -9,6 +9,7 @@ function getRouteBasePrefix(): string {
 const ROUTE_BASE_PREFIX = getRouteBasePrefix();
 export const MEMBER_ROUTE_PATH = ROUTE_BASE_PREFIX ? `${ROUTE_BASE_PREFIX}/` : '/';
 export const ADMIN_ROUTE_PATH = `${ROUTE_BASE_PREFIX}/admin`;
+export const ADMIN_STANDALONE_PATH = `${ROUTE_BASE_PREFIX}/admin.html`;
 const ROUTE_CHANGE_EVENT = 'vinclub:route-change';
 const ADMIN_PREVIEW_MEMBER_KEY = 'vinclub.admin.preview_member.v1';
 
@@ -20,11 +21,18 @@ function stripBasePrefix(pathname: string): string {
   return clean;
 }
 
-/** Kiểm tra URL hiện tại có đang ở trang Quản trị viên riêng biệt (/admin) hay không. */
+/** Kiểm tra có đang chạy trên trang HTML độc lập của Quản trị viên (admin.html) hay không. */
+export function isStandaloneAdminDocument(): boolean {
+  if (typeof document === 'undefined') return false;
+  return document.getElementById('admin-root') !== null;
+}
+
+/** Kiểm tra URL hiện tại có đang ở trang Quản trị viên độc lập (/admin hoặc /admin.html) hay không. */
 export function isAdminRoutePath(): boolean {
   if (typeof window === 'undefined') return false;
+  if (isStandaloneAdminDocument()) return true;
   const relPath = stripBasePrefix(window.location.pathname);
-  if (relPath === '/admin' || relPath.startsWith('/admin/')) {
+  if (relPath === '/admin' || relPath === '/admin.html' || relPath.startsWith('/admin/')) {
     return true;
   }
   if (window.location.search.includes('admin=1') || window.location.hash === '#admin') {
@@ -37,12 +45,13 @@ export function getCurrentAppRoute(): AppRouteMode {
   return isAdminRoutePath() ? 'admin' : 'member';
 }
 
-/** Chuẩn hóa các đường dẫn cũ (?admin=1 hoặc #admin) về đường dẫn sạch /admin. */
+/** Chuẩn hóa các đường dẫn cũ (?admin=1 hoặc #admin) về trang Quản trị viên độc lập. */
 export function normalizeAdminRouteIfNeeded(): void {
   if (typeof window === 'undefined') return;
   if (!isAdminRoutePath()) return;
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
-  if (pathname !== ADMIN_ROUTE_PATH || window.location.search.includes('admin=1') || window.location.hash === '#admin') {
+  const isCleanAdminPath = pathname === ADMIN_ROUTE_PATH || pathname === ADMIN_STANDALONE_PATH;
+  if (!isCleanAdminPath || window.location.search.includes('admin=1') || window.location.hash === '#admin') {
     window.history.replaceState(null, '', ADMIN_ROUTE_PATH);
   }
 }
@@ -50,6 +59,15 @@ export function normalizeAdminRouteIfNeeded(): void {
 export function navigateToAdminRoute(replace = false): void {
   if (typeof window === 'undefined') return;
   setAdminMemberPreviewEnabled(false);
+  // Nếu đang ở trang Hội viên (index.html), điều hướng hẳn sang trang Quản trị viên độc lập (/admin)
+  if (!isStandaloneAdminDocument()) {
+    if (replace) {
+      window.location.replace(ADMIN_ROUTE_PATH);
+    } else {
+      window.location.assign(ADMIN_ROUTE_PATH);
+    }
+    return;
+  }
   const current = window.location.pathname.replace(/\/+$/, '') || '/';
   if (current !== ADMIN_ROUTE_PATH || window.location.search || window.location.hash) {
     if (replace) {
@@ -63,6 +81,15 @@ export function navigateToAdminRoute(replace = false): void {
 
 export function navigateToMemberRoute(replace = false): void {
   if (typeof window === 'undefined') return;
+  // Nếu đang ở trang Quản trị viên độc lập (admin.html), điều hướng hẳn về trang Hội viên độc lập (/)
+  if (isStandaloneAdminDocument()) {
+    if (replace) {
+      window.location.replace(MEMBER_ROUTE_PATH);
+    } else {
+      window.location.assign(MEMBER_ROUTE_PATH);
+    }
+    return;
+  }
   const current = window.location.pathname;
   if (current !== MEMBER_ROUTE_PATH || window.location.search || window.location.hash) {
     if (replace) {

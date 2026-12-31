@@ -238,15 +238,87 @@ export async function approvePointRequestViaServer(
     points: Number(row.new_balance ?? row.balance_after ?? 0),
     tier: ((row.new_tier ?? row.tier) as CardTier | undefined) ?? 'member',
     note: 'Đã đối soát & phê duyệt qua Supabase Ledger RPC.',
-    notice: {
-      id: `notice_tx_${txId}`,
-      title: 'Giao dịch đã được phê duyệt',
-      content: 'Số dư đã được cập nhật nguyên tử vào sổ cái bất biến.',
-      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-      date: new Date().toISOString().slice(0, 10),
-      isRead: false,
-      type: 'in',
-    } as unknown as DirectInboxMessage,
+    notice: buildServerDirectNotice(
+      uid,
+      `notice_tx_${txId}`,
+      'Giao dịch đã được phê duyệt',
+      'Số dư đã được cập nhật nguyên tử vào sổ cái bất biến.',
+      'VinClub · Biến động số dư',
+    ),
+  };
+}
+
+function buildServerDirectNotice(
+  targetUserId: string,
+  id: string,
+  title: string,
+  body: string,
+  sender = 'Ban Quản trị VinClub',
+): DirectInboxMessage {
+  const now = new Date();
+  return {
+    id,
+    kind: 'notification',
+    targetUserId,
+    title,
+    body,
+    sender,
+    createdAt: now.getTime(),
+    date: now.toISOString().slice(0, 10),
+    time: now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
+    readByUserIds: [],
+  };
+}
+
+export interface AdminAdjustBalanceResponse {
+  ok: true;
+  uid: string;
+  txId: number;
+  txCode: string;
+  appliedDeltaVnd: number;
+  balanceBefore: number;
+  points: number;
+  tier: CardTier;
+  notice: DirectInboxMessage;
+}
+
+export async function adjustUserBalanceViaServer(
+  uid: string,
+  deltaVnd: number,
+  reason?: string,
+): Promise<AdminAdjustBalanceResponse> {
+  const headers = await getBearerHeaders();
+  const res = await requestJson<{ ok: true; uid: string; result?: Record<string, unknown> }>(
+    `/admin-ops/users/${encodeURIComponent(uid)}/adjust-balance`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ deltaVnd: Math.round(deltaVnd), reason }),
+    },
+  );
+  const row = res.result ?? {};
+  const appliedDelta = Number(row.applied_delta_vnd ?? deltaVnd);
+  const newBalance = Number(row.new_balance ?? 0);
+  const txCode = String(row.tx_code ?? `ADM-${Date.now()}`);
+  const cleanReason =
+    reason?.trim() ||
+    (appliedDelta > 0 ? 'Quản trị viên cộng tiền trực tiếp' : 'Quản trị viên khấu trừ số dư');
+  return {
+    ok: true,
+    uid: res.uid || uid,
+    txId: Number(row.tx_id ?? 0),
+    txCode,
+    appliedDeltaVnd: appliedDelta,
+    balanceBefore: Number(row.balance_before ?? 0),
+    points: newBalance,
+    tier: ((row.new_tier ?? 'member') as CardTier),
+    notice: buildServerDirectNotice(
+      uid,
+      `notice_adj_${txCode}`,
+      'Biến động số dư',
+      `${appliedDelta > 0 ? '+' : '-'}${Math.abs(appliedDelta).toLocaleString('vi-VN')} đ · Số dư mới: ${newBalance.toLocaleString('vi-VN')} đ · ${cleanReason}`,
+      'VinClub · Biến động số dư',
+    ),
   };
 }
 
@@ -273,15 +345,13 @@ export async function rejectPointRequestViaServer(
     points: Number(row.new_balance ?? row.balance_after ?? 0),
     tier: ((row.new_tier ?? row.tier) as CardTier | undefined) ?? 'member',
     note: reason || 'Giao dịch bị từ chối sau khi đối soát.',
-    notice: {
-      id: `notice_tx_${txId}`,
-      title: 'Giao dịch bị từ chối',
-      content: reason || 'Vui lòng kiểm tra lại biên lai hoặc liên hệ CSKH 24/7.',
-      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-      date: new Date().toISOString().slice(0, 10),
-      isRead: false,
-      type: 'system',
-    } as unknown as DirectInboxMessage,
+    notice: buildServerDirectNotice(
+      uid,
+      `notice_tx_${txId}`,
+      'Giao dịch bị từ chối',
+      reason || 'Vui lòng kiểm tra lại biên lai hoặc liên hệ CSKH 24/7.',
+      'VinClub · Biến động số dư',
+    ),
   };
 }
 
@@ -303,15 +373,13 @@ export async function approveKycViaServer(uid: string): Promise<AdminKycDecision
     kycStatus: res.kycStatus,
     kycApprovedAt: Date.now(),
     kycRejectReason: null,
-    notice: {
-      id: `notice_kyc_${res.uid}`,
-      title: 'Xác thực KYC thành công',
-      content: 'Hồ sơ định danh của bạn đã được phê duyệt.',
-      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-      date: new Date().toISOString().slice(0, 10),
-      isRead: false,
-      type: 'system',
-    } as unknown as DirectInboxMessage,
+    notice: buildServerDirectNotice(
+      res.uid,
+      `notice_kyc_${res.uid}`,
+      'Xác thực KYC thành công',
+      'Hồ sơ định danh của bạn đã được phê duyệt.',
+      'Bộ phận Thẩm định VinClub',
+    ),
   };
 }
 
@@ -336,15 +404,13 @@ export async function rejectKycViaServer(
     kycStatus: res.kycStatus,
     kycApprovedAt: null,
     kycRejectReason: res.kycRejectReason,
-    notice: {
-      id: `notice_kyc_${res.uid}`,
-      title: 'Cần bổ sung hồ sơ KYC',
-      content: res.kycRejectReason || 'Ảnh CCCD chưa rõ nét hoặc thông tin chưa khớp.',
-      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-      date: new Date().toISOString().slice(0, 10),
-      isRead: false,
-      type: 'system',
-    } as unknown as DirectInboxMessage,
+    notice: buildServerDirectNotice(
+      res.uid,
+      `notice_kyc_${res.uid}`,
+      'Cần bổ sung hồ sơ KYC',
+      res.kycRejectReason || 'Ảnh CCCD chưa rõ nét hoặc thông tin chưa khớp.',
+      'Bộ phận Thẩm định VinClub',
+    ),
   };
 }
 
@@ -368,15 +434,13 @@ export async function updateUserTierViaServer(
     uid: res.uid,
     tier: res.tier,
     tierLockedByAdmin: res.tierLockedByAdmin,
-    notice: {
-      id: `notice_tier_${res.uid}`,
-      title: 'Cập nhật hạng thẻ hội viên',
-      content: `Hạng thẻ hiện tại của bạn: ${res.tier.toUpperCase()}.`,
-      time: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
-      date: new Date().toISOString().slice(0, 10),
-      isRead: false,
-      type: 'system',
-    } as unknown as DirectInboxMessage,
+    notice: buildServerDirectNotice(
+      res.uid,
+      `notice_tier_${res.uid}`,
+      'Cập nhật hạng thẻ hội viên',
+      `Hạng thẻ hiện tại của bạn: ${res.tier.toUpperCase()}.`,
+      'Ban Quản trị VinClub',
+    ),
   };
 }
 

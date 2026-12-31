@@ -112,6 +112,25 @@ export function isIosDevice(): boolean {
   return isClassicIos || isIpadOs;
 }
 
+export function isAndroidDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android/i.test(navigator.userAgent || '');
+}
+
+export function isInAppBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Zalo|FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|BytedanceWebview|musical_ly|TikTok|\bwv\b/i.test(
+    ua,
+  );
+}
+
+export function getMobilePlatform(): 'ios' | 'android' | 'desktop' {
+  if (isIosDevice()) return 'ios';
+  if (isAndroidDevice()) return 'android';
+  return 'desktop';
+}
+
 export function isStandaloneMode(): boolean {
   if (typeof window === 'undefined') return false;
   const displayStandalone = window.matchMedia?.('(display-mode: standalone)')?.matches;
@@ -161,13 +180,26 @@ export function setAppBadge(count: number): void {
   }
 }
 
+function getServiceWorkerBasePath(): string {
+  const rawBase =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.BASE_URL === 'string'
+      ? import.meta.env.BASE_URL
+      : '/';
+  const normalized = rawBase.startsWith('/') ? rawBase : `/${rawBase}`;
+  return normalized.endsWith('/') ? normalized : `${normalized}/`;
+}
+
 export function registerAppServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return Promise.resolve(null);
   }
   if (!swRegistrationPromise) {
+    const scope = getServiceWorkerBasePath();
+    const swUrl = `${scope}sw.js`;
     swRegistrationPromise = navigator.serviceWorker
-      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .register(swUrl, { scope, updateViaCache: 'none' })
       .then((reg) => {
         if (reg.waiting) {
           reg.waiting.postMessage({ type: 'SKIP_WAITING' });
@@ -275,7 +307,8 @@ export async function getBackgroundPushStatus(): Promise<BackgroundPushStatus> {
   try {
     const reg =
       (await registerAppServiceWorker()) ??
-      (await navigator.serviceWorker.getRegistration('/')) ??
+      (await navigator.serviceWorker.getRegistration(getServiceWorkerBasePath())) ??
+      (await navigator.serviceWorker.getRegistration()) ??
       null;
     const sub = await reg?.pushManager?.getSubscription();
     if (sub && sub.endpoint) {
@@ -444,7 +477,9 @@ export async function syncExistingPushSubscription(): Promise<void> {
 export async function unsubscribeDeviceFromWebPush(): Promise<boolean> {
   if (typeof window === 'undefined' || !isPushManagerSupported()) return false;
   try {
-    const reg = await navigator.serviceWorker.getRegistration('/');
+    const reg =
+      (await navigator.serviceWorker.getRegistration(getServiceWorkerBasePath())) ??
+      (await navigator.serviceWorker.getRegistration());
     const sub = await reg?.pushManager?.getSubscription();
     const endpoint = sub?.endpoint || lastSubscribedEndpoint;
     const idToken = await getAccessToken();
@@ -573,7 +608,8 @@ export async function sendSystemPushNotification(payload: SystemPushPayload): Pr
   try {
     const reg =
       (await registerAppServiceWorker()) ??
-      (await navigator.serviceWorker?.getRegistration('/')) ??
+      (await navigator.serviceWorker?.getRegistration(getServiceWorkerBasePath())) ??
+      (await navigator.serviceWorker?.getRegistration()) ??
       null;
 
     if (reg && typeof reg.showNotification === 'function') {

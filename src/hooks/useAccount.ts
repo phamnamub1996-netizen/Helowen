@@ -14,7 +14,9 @@ import {
 } from '../lib/supabaseAuth';
 import { getSupabaseClient } from '../lib/supabase';
 import {
+  fetchSupabaseAppSettings,
   fetchSupabaseCskhMessages,
+  fetchSupabaseDirectMessages,
   fetchSupabaseMyProfile,
   fetchSupabaseProjects,
 } from '../lib/supabaseData';
@@ -112,6 +114,9 @@ import {
   signInboxContractDoc,
   syncUserProfileFields,
   syncUserWalletFields,
+  CSKH_QUICK_REPLIES_CONFIG_ID,
+  REFERRAL_CONFIG_ID,
+  supabaseRowToProject,
   toggleProjectOpenDoc,
   updatePointTransactionStatusDoc,
   updateProjectDoc,
@@ -127,6 +132,7 @@ import {
 } from '../lib/firestoreSync';
 import {
   ServerOpsError,
+  adjustUserBalanceViaServer,
   approveKycViaServer,
   approvePointRequestViaServer,
   buyServerWheelSpin,
@@ -1288,42 +1294,53 @@ export function useAccount() {
 
     const syncFromSupabase = async () => {
       try {
-        const [profile, remoteProjects, remoteCskh] = await Promise.all([
-          fetchSupabaseMyProfile(),
-          fetchSupabaseProjects(),
-          fetchSupabaseCskhMessages(100),
-        ]);
+        const [profile, remoteProjects, remoteCskh, remoteDirectMessages, remoteAppSettings] =
+          await Promise.all([
+            fetchSupabaseMyProfile(),
+            fetchSupabaseProjects(),
+            fetchSupabaseCskhMessages(100),
+            fetchSupabaseDirectMessages(80),
+            fetchSupabaseAppSettings(),
+          ]);
         if (cancelled) return;
 
-        if (remoteProjects.length > 0) {
-          const mappedProjects = remoteProjects.map((row) =>
-            firestoreDocToProject(String(row.project_key ?? row.id), {
-              id: String(row.project_key ?? row.id),
-              brand: row.brand,
-              name: row.name,
-              location: row.location,
-              scaleText: row.scale_text,
-              subtitle: row.subtitle,
-              rateLabel: row.profit_rate_label,
-              profitRateNum: row.profit_rate_num,
-              durationText: row.duration_text,
-              durationMinutes: row.duration_minutes,
-              minInvestment: Number(row.min_investment ?? 0),
-              maxInvestment: Number(row.max_investment ?? 0),
-              progressPercent: Number(row.progress_percent ?? 0),
-              isOpen: row.is_open !== false,
-              sortOrder: Number(row.sort_order ?? 100),
-            }),
-          );
-          const nextStatuses: Record<string, boolean> = {};
-          mappedProjects.forEach((p) => {
-            nextStatuses[p.id] = p.isOpen !== false;
-          });
+        const mappedProjects =
+          remoteProjects.length > 0
+            ? remoteProjects.map((row) => supabaseRowToProject(row as Record<string, unknown>))
+            : null;
+        const nextProjectStatuses: Record<string, boolean> | null = mappedProjects
+          ? mappedProjects.reduce<Record<string, boolean>>((acc, p) => {
+              acc[p.id] = p.isOpen !== false;
+              return acc;
+            }, {})
+          : null;
+
+        const quickRepliesPayload = remoteAppSettings[CSKH_QUICK_REPLIES_CONFIG_ID];
+        const parsedQuickReplies = quickRepliesPayload
+          ? firestoreDocToQuickRepliesConfig(quickRepliesPayload)
+          : null;
+        const referralPayload = remoteAppSettings[REFERRAL_CONFIG_ID];
+        const parsedReferral = referralPayload
+          ? firestoreDocToReferralConfig(referralPayload)
+          : null;
+
+        if (mappedProjects || parsedQuickReplies || parsedReferral) {
           commitShared((prev) => ({
             ...prev,
-            projects: mappedProjects,
-            projectsInitialized: true,
-            projectStatuses: nextStatuses,
+            ...(mappedProjects && nextProjectStatuses
+              ? {
+                  projects: mappedProjects,
+                  projectsInitialized: true,
+                  projectStatuses: nextProjectStatuses,
+                }
+              : {}),
+            ...(parsedQuickReplies
+              ? {
+                  customerCskhQuickReplies: parsedQuickReplies.customerReplies,
+                  adminCskhQuickReplies: parsedQuickReplies.adminReplies,
+                }
+              : {}),
+            ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
           }));
         }
 
@@ -1590,6 +1607,33 @@ export function useAccount() {
                 ...prev.users,
               ];
 
+          const mappedDirectMessages: DirectInboxMessage[] = remoteDirectMessages.map((row) => {
+            const createdMs = row.created_at ? Date.parse(String(row.created_at)) : Date.now();
+            const createdDate = new Date(Number.isFinite(createdMs) ? createdMs : Date.now());
+            return firestoreDocToDirectMessage(String(row.msg_key ?? row.id), {
+              id: String(row.msg_key ?? row.id),
+              kind: row.kind === 'inbox' ? 'inbox' : 'notification',
+              targetUserId: row.target_scope === 'all' || !row.target_user_id ? 'all' : uid,
+              title: row.title,
+              body: row.body,
+              sender: row.sender,
+              image: row.image_url ?? undefined,
+              eventType: row.event_type ?? undefined,
+              projectId: row.project_key ?? undefined,
+              projectName: row.project_name ?? undefined,
+              requiresSignature: Boolean(row.requires_signature),
+              contractStatus: row.contract_status ?? undefined,
+              contractCode: row.contract_code ?? undefined,
+              signedAt: row.signed_at ? Date.parse(String(row.signed_at)) : undefined,
+              signedByName: row.signed_by_name ?? undefined,
+              signatureDataUrl: row.signature_path ?? undefined,
+              createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
+              date: createdDate.toISOString().slice(0, 10),
+              time: nowTimeStr(createdDate),
+              readByUserIds: Array.isArray(row.read_by_user_ids) ? row.read_by_user_ids : [],
+            });
+          });
+
           return {
             ...prev,
             activeUserId: uid,
@@ -1598,6 +1642,7 @@ export function useAccount() {
               ...prev.cskhMessages.filter((m) => m.userId !== uid),
               ...mappedCskh,
             ],
+            ...(remoteDirectMessages.length > 0 ? { directMessages: mappedDirectMessages } : {}),
           };
         });
       } catch {
@@ -1605,35 +1650,34 @@ export function useAccount() {
       }
     };
 
+    let syncTimer: number | null = null;
+    const scheduleSync = () => {
+      if (cancelled) return;
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(() => {
+        syncTimer = null;
+        void syncFromSupabase();
+      }, 120);
+    };
+
     void syncFromSupabase();
 
     const channel = supabase
       .channel(`vinclub_ssot_${uid}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_projects' }, () => {
-        void syncFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_statuses' }, () => {
-        void syncFromSupabase();
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_projects' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_statuses' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'direct_messages' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, scheduleSync)
       .subscribe();
 
     return () => {
       cancelled = true;
+      if (syncTimer !== null) window.clearTimeout(syncTimer);
       void supabase.removeChannel(channel);
     };
   }, [authReady, firebaseUser, commitShared]);
@@ -1660,6 +1704,9 @@ export function useAccount() {
           { data: interestRows },
           { data: cskhRows },
           { data: auditRows },
+          remoteProjects,
+          remoteDirectMessages,
+          remoteAppSettings,
         ] = await Promise.all([
           supabase
             .from('users')
@@ -1693,9 +1740,54 @@ export function useAccount() {
             .select('id, audit_key, action, actor_email, target_uid_snapshot, target_label, summary, created_at')
             .order('created_at', { ascending: false })
             .limit(100),
+          fetchSupabaseProjects(),
+          fetchSupabaseDirectMessages(120),
+          fetchSupabaseAppSettings(),
         ]);
 
-        if (cancelled || usersErr || !Array.isArray(userRows) || userRows.length === 0) return;
+        if (cancelled) return;
+
+        const mappedProjects =
+          remoteProjects.length > 0
+            ? remoteProjects.map((row) => supabaseRowToProject(row as Record<string, unknown>))
+            : null;
+        const nextProjectStatuses: Record<string, boolean> | null = mappedProjects
+          ? mappedProjects.reduce<Record<string, boolean>>((acc, p) => {
+              acc[p.id] = p.isOpen !== false;
+              return acc;
+            }, {})
+          : null;
+        const quickRepliesPayload = remoteAppSettings[CSKH_QUICK_REPLIES_CONFIG_ID];
+        const parsedQuickReplies = quickRepliesPayload
+          ? firestoreDocToQuickRepliesConfig(quickRepliesPayload)
+          : null;
+        const referralPayload = remoteAppSettings[REFERRAL_CONFIG_ID];
+        const parsedReferral = referralPayload
+          ? firestoreDocToReferralConfig(referralPayload)
+          : null;
+
+        if (usersErr || !Array.isArray(userRows) || userRows.length === 0) {
+          if (mappedProjects || parsedQuickReplies || parsedReferral) {
+            commitShared((prev) => ({
+              ...prev,
+              ...(mappedProjects && nextProjectStatuses
+                ? {
+                    projects: mappedProjects,
+                    projectsInitialized: true,
+                    projectStatuses: nextProjectStatuses,
+                  }
+                : {}),
+              ...(parsedQuickReplies
+                ? {
+                    customerCskhQuickReplies: parsedQuickReplies.customerReplies,
+                    adminCskhQuickReplies: parsedQuickReplies.adminReplies,
+                  }
+                : {}),
+              ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
+            }));
+          }
+          return;
+        }
 
         const dbIdToUid = new Map<number, string>();
         userRows.forEach((row) => {
@@ -1918,64 +2010,188 @@ export function useAccount() {
           };
         });
 
-        commitShared((prev) => ({
-          ...prev,
-          users: mappedUsers,
-          cskhMessages: mappedAllCskh,
-          adminAuditLogs: mappedAuditLogs,
-        }));
+        const mappedAdminDirectMessages: DirectInboxMessage[] = remoteDirectMessages.map((row) => {
+          const targetDbId =
+            row.target_user_id !== null && row.target_user_id !== undefined
+              ? Number(row.target_user_id)
+              : null;
+          const targetUid =
+            row.target_scope === 'all' || targetDbId === null || !Number.isFinite(targetDbId)
+              ? 'all'
+              : (dbIdToUid.get(targetDbId) ?? String(targetDbId));
+          const createdMs = row.created_at ? Date.parse(String(row.created_at)) : Date.now();
+          const createdDate = new Date(Number.isFinite(createdMs) ? createdMs : Date.now());
+          return firestoreDocToDirectMessage(String(row.msg_key ?? row.id), {
+            id: String(row.msg_key ?? row.id),
+            kind: row.kind === 'inbox' ? 'inbox' : 'notification',
+            targetUserId: targetUid,
+            title: row.title,
+            body: row.body,
+            sender: row.sender,
+            image: row.image_url ?? undefined,
+            eventType: row.event_type ?? undefined,
+            projectId: row.project_key ?? undefined,
+            projectName: row.project_name ?? undefined,
+            requiresSignature: Boolean(row.requires_signature),
+            contractStatus: row.contract_status ?? undefined,
+            contractCode: row.contract_code ?? undefined,
+            signedAt: row.signed_at ? Date.parse(String(row.signed_at)) : undefined,
+            signedByName: row.signed_by_name ?? undefined,
+            signatureDataUrl: row.signature_path ?? undefined,
+            createdAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
+            date: createdDate.toISOString().slice(0, 10),
+            time: nowTimeStr(createdDate),
+            readByUserIds: Array.isArray(row.read_by_user_ids) ? row.read_by_user_ids : [],
+          });
+        });
+
+        commitShared((prev) => {
+          // Tự động cộng badge tin nhắn chưa đọc phía Admin khi hội viên gửi tin nhắn mới theo thời gian thực
+          const nextUnread = { ...prev.cskhUnreadByAdmin };
+          if (prev.cskhMessages.length > 0) {
+            const knownIds = new Set(prev.cskhMessages.map((m) => m.id));
+            mappedAllCskh.forEach((m) => {
+              if (m.from === 'user' && !knownIds.has(m.id)) {
+                nextUnread[m.userId] = (nextUnread[m.userId] ?? 0) + 1;
+              }
+            });
+          }
+
+          return {
+            ...prev,
+            users: mappedUsers,
+            cskhMessages: mappedAllCskh,
+            cskhUnreadByAdmin: nextUnread,
+            adminAuditLogs: mappedAuditLogs,
+            ...(mappedProjects && nextProjectStatuses
+              ? {
+                  projects: mappedProjects,
+                  projectsInitialized: true,
+                  projectStatuses: nextProjectStatuses,
+                }
+              : {}),
+            ...(remoteDirectMessages.length > 0
+              ? { directMessages: mappedAdminDirectMessages }
+              : {}),
+            ...(parsedQuickReplies
+              ? {
+                  customerCskhQuickReplies: parsedQuickReplies.customerReplies,
+                  adminCskhQuickReplies: parsedQuickReplies.adminReplies,
+                }
+              : {}),
+            ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
+          };
+        });
       } catch {
         // Giữ nguyên dữ liệu hiện tại nếu mạng gián đoạn
       }
+    };
+
+    let adminSyncTimer: number | null = null;
+    const scheduleAdminSync = () => {
+      if (cancelled) return;
+      if (adminSyncTimer !== null) window.clearTimeout(adminSyncTimer);
+      adminSyncTimer = window.setTimeout(() => {
+        adminSyncTimer = null;
+        void syncAdminFromSupabase();
+      }, 120);
     };
 
     void syncAdminFromSupabase();
 
     const adminChannel = supabase
       .channel(`vinclub_admin_ssot_${firebaseUser.uid}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, () => {
-        void syncAdminFromSupabase();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_projects' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_statuses' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'direct_messages' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, scheduleAdminSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_audit_logs' }, scheduleAdminSync)
+      .subscribe();
+
+    return () => {
+      cancelled = true;
+      if (adminSyncTimer !== null) window.clearTimeout(adminSyncTimer);
+      void supabase.removeChannel(adminChannel);
+    };
+  }, [authReady, firebaseUser, isFirebaseAdmin, commitShared]);
+
+  // Lắng nghe cấu hình mã giới thiệu và danh mục dự án công khai (hoạt động cả trước khi đăng nhập).
+  useEffect(() => {
+    const supabase = getSupabaseClient();
+    if (!supabase) return undefined;
+    let cancelled = false;
+
+    const loadPublicCatalogAndSettings = async () => {
+      try {
+        const [remoteProjects, remoteSettings] = await Promise.all([
+          fetchSupabaseProjects(),
+          fetchSupabaseAppSettings(),
+        ]);
+        if (cancelled) return;
+        const mappedProjects =
+          remoteProjects.length > 0
+            ? remoteProjects.map((row) => supabaseRowToProject(row as Record<string, unknown>))
+            : null;
+        const nextStatuses = mappedProjects
+          ? mappedProjects.reduce<Record<string, boolean>>((acc, p) => {
+              acc[p.id] = p.isOpen !== false;
+              return acc;
+            }, {})
+          : null;
+        const referralPayload = remoteSettings[REFERRAL_CONFIG_ID];
+        const parsedReferral = referralPayload
+          ? firestoreDocToReferralConfig(referralPayload)
+          : null;
+        const quickPayload = remoteSettings[CSKH_QUICK_REPLIES_CONFIG_ID];
+        const parsedQuick = quickPayload ? firestoreDocToQuickRepliesConfig(quickPayload) : null;
+
+        if (mappedProjects || parsedReferral || parsedQuick) {
+          commitShared((prev) => ({
+            ...prev,
+            ...(mappedProjects && nextStatuses
+              ? {
+                  projects: mappedProjects,
+                  projectsInitialized: true,
+                  projectStatuses: nextStatuses,
+                }
+              : {}),
+            ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
+            ...(parsedQuick
+              ? {
+                  customerCskhQuickReplies: parsedQuick.customerReplies,
+                  adminCskhQuickReplies: parsedQuick.adminReplies,
+                }
+              : {}),
+          }));
+        }
+      } catch {
+        // Giữ cấu hình mặc định nếu chưa có kết nối
+      }
+    };
+
+    void loadPublicCatalogAndSettings();
+    const publicChannel = supabase
+      .channel('vinclub_public_catalog_settings')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_projects' }, () => {
+        void loadPublicCatalogAndSettings();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
-        void syncAdminFromSupabase();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_statuses' }, () => {
+        void loadPublicCatalogAndSettings();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'investment_contracts' }, () => {
-        void syncAdminFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'interest_logs' }, () => {
-        void syncAdminFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cskh_messages' }, () => {
-        void syncAdminFromSupabase();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_audit_logs' }, () => {
-        void syncAdminFromSupabase();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings' }, () => {
+        void loadPublicCatalogAndSettings();
       })
       .subscribe();
 
     return () => {
       cancelled = true;
-      void supabase.removeChannel(adminChannel);
+      void supabase.removeChannel(publicChannel);
     };
-  }, [authReady, firebaseUser, isFirebaseAdmin, commitShared]);
-
-  // Lắng nghe cấu hình mã giới thiệu công khai (hoạt động cả trước khi đăng nhập để xác thực trang đăng ký).
-  useEffect(() => {
-    const unsub = onSnapshot(
-      referralConfigDocRef(),
-      (snap) => {
-        if (!snap.exists()) return;
-        const parsed = firestoreDocToReferralConfig(snap.data() as Record<string, unknown>);
-        commitShared((prev) => ({
-          ...prev,
-          referralConfig: parsed,
-        }));
-      },
-      () => {
-        // Giữ cấu hình mặc định ['V-ECU'] nếu chưa được khởi tạo trên Firestore
-      },
-    );
-    return () => unsub();
   }, [commitShared]);
 
   const recordAdminAudit = useCallback(
@@ -4947,34 +5163,47 @@ export function useAccount() {
 
         if (isFirebaseAdmin && !userId.startsWith('u-')) {
           try {
-            await syncUserWalletFields(userId, {
-              points: op.nextPoints,
-              preserveTier: op.preserveTier,
-            });
-            await Promise.all([
-              createPointTransactionDoc(userId, op.entry),
-              createDirectMessageDoc(op.notice),
-            ]);
-            const parsed = parseBalanceAlertNotice(op.notice);
-            await createRealtimeNotificationDoc({
-              id: `ntf-${op.notice.id}`,
+            const serverRes = await adjustUserBalanceViaServer(
               userId,
-              type: parsed.isDebit ? 'out' : 'in',
-              title: op.notice.title,
-              content: op.notice.body,
-              amount: parsed.deltaText ?? undefined,
-              balance: parsed.balanceText ?? undefined,
-              account: parsed.accountText ?? undefined,
-            }).catch(() => undefined);
+              op.entry.points,
+              op.entry.note ?? '',
+            );
+            const resolvedTxCode = serverRes.txCode || op.entry.txCode;
+            const syncedNotice: DirectInboxMessage = {
+              ...op.notice,
+              id: serverRes.notice?.id || op.notice.id,
+            };
+            await createDirectMessageDoc(syncedNotice).catch(() => undefined);
+            commitShared((prev) => ({
+              ...prev,
+              users: prev.users.map((u) =>
+                u.id === userId
+                  ? {
+                      ...u,
+                      points: serverRes.points,
+                      availableBalance: serverRes.points,
+                      tier: serverRes.tier,
+                      history: u.history.map((h) =>
+                        h.id === op.entry.id ? { ...h, txCode: resolvedTxCode } : h,
+                      ),
+                    }
+                  : u,
+              ),
+            }));
             recordAdminAudit({
               action: 'adjust_balance',
               targetUserId: userId,
               targetLabel: targetUser?.fullName ?? userId,
-              summary: `${op.entry.title} (Số dư mới: ${formatVnd(op.nextPoints)}) — ${op.entry.note ?? ''}`,
+              summary: `${op.entry.title} (Số dư mới: ${formatVnd(serverRes.points)}) — ${op.entry.note ?? ''}`,
             });
-            return { ok: true, synced: true, nextPoints: op.nextPoints, txCode: op.entry.txCode };
+            return {
+              ok: true,
+              synced: true,
+              nextPoints: serverRes.points,
+              txCode: resolvedTxCode,
+            };
           } catch (error) {
-            // Hoàn tác trạng thái cục bộ nếu Firestore từ chối để giao diện không lệch với dữ liệu thật
+            // Hoàn tác trạng thái cục bộ nếu máy chủ từ chối để giao diện luôn khớp dữ liệu thật
             commitShared((prev) => ({
               ...prev,
               users: prev.users.map((u) =>
@@ -4996,7 +5225,7 @@ export function useAccount() {
               error:
                 error instanceof Error
                   ? error.message
-                  : 'Không thể đồng bộ số dư lên Firebase Firestore.',
+                  : 'Không thể đồng bộ điều chỉnh số dư lên máy chủ.',
             };
           }
         }
@@ -6053,7 +6282,7 @@ export function useAccount() {
             [userId]: 0,
           },
         }));
-        if (isFirebaseAdmin && remoteUserIdsRef.current.has(userId)) {
+        if (isFirebaseAdmin && (remoteUserIdsRef.current.has(userId) || !userId.startsWith('u-'))) {
           runFirestoreAsync(() => createCskhMessageDoc(userId, reply));
           const preview = clean
             ? clean.slice(0, 140) + (clean.length > 140 ? '…' : '')

@@ -1,6 +1,7 @@
 import { OperationType, handleFirestoreError } from '../firebase';
 import { getSupabaseClient } from './supabase';
 import { getSupabaseCurrentUser, isSupabaseAdminUser } from './supabaseAuth';
+import { buildProjectSupabaseRow, supabaseRowToProject } from './projectRowMapper';
 
 // Zero-Firebase compatibility layer: preserves pure mappers/sanitizers & function signatures
 // while guaranteeing zero runtime calls to Firebase/Firestore SDK.
@@ -84,7 +85,10 @@ import {
   appendSignedContractIdsSelf,
   createInvestmentContractAtomic,
   ensureMemberProfileSelf,
+  markDirectMessageReadSelf,
   redeemGiftAtomic,
+  signDirectMessageContractSelf,
+  submitDepositRequestSelf,
   updateMyPresence,
   updateMyProfileSelf,
   withdrawRequestAtomic,
@@ -810,13 +814,32 @@ function buildPointTransactionPayload(uid: string, entry: PointEntry): { txId: s
 }
 
 export async function createPointTransactionDoc(uid: string, entry: PointEntry): Promise<void> {
-  const { txId, payload } = buildPointTransactionPayload(uid, entry);
+  if (!getSupabaseClient()) return;
+  const { txId } = buildPointTransactionPayload(uid, entry);
   const path = `users/${uid}/transactions/${txId}`;
 
-  try {
-    await setDoc(doc(db, 'users', uid, 'transactions', txId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+  if (entry.kind === 'deposit' && entry.status === 'pending') {
+    const amountVnd = Math.max(
+      1,
+      Math.min(1_000_000_000_000, Math.round(Math.abs(entry.vndAmount ?? entry.points))),
+    );
+    try {
+      await submitDepositRequestSelf({
+        txKey: txId,
+        txCode: clampStr(entry.txCode ?? txId, 40),
+        amountVnd,
+        channel: entry.channel ? clampStr(entry.channel, 120) : 'Chuyển khoản ngân hàng',
+        note: entry.note ? clampStr(entry.note, 400) : undefined,
+        receiptPath:
+          typeof entry.receiptImage === 'string' &&
+          entry.receiptImage.trim().length > 0 &&
+          entry.receiptImage.length <= 260_000
+            ? entry.receiptImage.trim()
+            : undefined,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
   }
 }
 
@@ -981,6 +1004,8 @@ export async function upsertProjectStatusDoc(projectId: string, isOpen: boolean)
 }
 
 export async function createDirectMessageDoc(msg: DirectInboxMessage): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const msgId = sanitizeId(msg.id, 'dm');
   const path = `directMessages/${msgId}`;
   const validEvents = new Set<ProjectNotificationEventType>([
@@ -989,44 +1014,47 @@ export async function createDirectMessageDoc(msg: DirectInboxMessage): Promise<v
     'project_closed',
     'general',
   ]);
-  const payload: Record<string, unknown> = {
-    id: msgId,
+  const isAll = msg.targetUserId === 'all';
+  const targetUserId = isAll ? null : await resolveSupabaseUserId(client, msg.targetUserId);
+  if (!isAll && targetUserId === null) return;
+
+  const row: Record<string, unknown> = {
+    msg_key: msgId,
     kind: msg.kind === 'inbox' ? 'inbox' : 'notification',
-    targetUserId: msg.targetUserId === 'all' ? 'all' : sanitizeId(msg.targetUserId, 'u'),
+    target_user_id: targetUserId,
+    target_scope: isAll ? 'all' : 'user',
+    sender: clampStr(msg.sender, 120, 'Ban Quản trị VinClub'),
     title: clampStr(msg.title, 160, 'Thông báo VinClub'),
     body: clampStr(msg.body, 2000, ' '),
-    sender: clampStr(msg.sender, 120, 'Ban Quản trị VinClub'),
-    date: clampStr(msg.date, 20),
-    time: clampStr(msg.time, 16),
-    readByUserIds: [],
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    image_url:
+      typeof msg.image === 'string' && msg.image.trim().length > 0 && msg.image.length <= 320_000
+        ? msg.image.trim()
+        : null,
+    event_type: msg.eventType && validEvents.has(msg.eventType) ? msg.eventType : null,
+    project_key:
+      msg.projectId && msg.projectId.trim().length > 0 ? sanitizeId(msg.projectId, 'proj') : null,
+    project_name:
+      msg.projectName && msg.projectName.trim().length > 0
+        ? clampStr(msg.projectName.trim(), 200)
+        : null,
+    requires_signature: Boolean(msg.requiresSignature),
+    contract_status: msg.requiresSignature
+      ? msg.contractStatus === 'signed'
+        ? 'signed'
+        : 'pending_signature'
+      : null,
+    contract_code:
+      msg.requiresSignature && msg.contractCode && msg.contractCode.trim().length > 0
+        ? clampStr(msg.contractCode.trim(), 64)
+        : null,
+    read_by_user_ids: [],
   };
-  if (msg.targetUserName) {
-    payload.targetUserName = clampStr(msg.targetUserName, 120);
-  }
-  if (typeof msg.image === 'string' && msg.image.trim().length > 0 && msg.image.length <= 320_000) {
-    payload.image = msg.image.trim();
-  }
-  if (msg.eventType && validEvents.has(msg.eventType)) {
-    payload.eventType = msg.eventType;
-  }
-  if (msg.projectId && msg.projectId.trim().length > 0) {
-    payload.projectId = sanitizeId(msg.projectId, 'proj');
-  }
-  if (msg.projectName && msg.projectName.trim().length > 0) {
-    payload.projectName = clampStr(msg.projectName.trim(), 200);
-  }
-  if (msg.requiresSignature) {
-    payload.requiresSignature = true;
-    payload.contractStatus = msg.contractStatus === 'signed' ? 'signed' : 'pending_signature';
-    if (msg.contractCode && msg.contractCode.trim().length > 0) {
-      payload.contractCode = clampStr(msg.contractCode.trim(), 64);
-    }
-  }
 
   try {
-    await setDoc(doc(db, 'directMessages', msgId), payload);
+    const { error } = await client
+      .from('direct_messages')
+      .upsert(row, { onConflict: 'msg_key' });
+    if (error) handleFirestoreError(error, OperationType.CREATE, path);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -1041,43 +1069,30 @@ export async function signInboxContractDoc(
     signedAt: number;
   },
 ): Promise<void> {
+  if (!getSupabaseClient()) return;
   const cleanId = sanitizeId(messageId, 'dm');
   const path = `directMessages/${cleanId}`;
   if (!isSafeDisplayImage(payload.signatureDataUrl, 180_000)) {
     throw new Error('Ảnh chữ ký điện tử vượt quá kích thước cho phép.');
   }
   try {
-    await updateDoc(doc(db, 'directMessages', cleanId), {
-      contractStatus: 'signed',
-      signedAt: Math.round(payload.signedAt),
-      signedByUserId: payload.uid,
-      signedByName: clampStr(payload.signerName.trim(), 120, 'Hội viên VinClub'),
-      signatureDataUrl: payload.signatureDataUrl.trim(),
-      readByUserIds: arrayUnion(payload.uid),
-      updatedAt: serverTimestamp(),
+    await signDirectMessageContractSelf({
+      msgKey: cleanId,
+      signerName: clampStr(payload.signerName.trim(), 120, 'Hội viên VinClub'),
+      signaturePath: payload.signatureDataUrl.trim(),
     });
   } catch (error) {
-    if (error instanceof Error && error.message.includes('No document to update')) {
-      return;
-    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function markDirectMessageReadDoc(messageId: string, uid: string): Promise<void> {
+export async function markDirectMessageReadDoc(messageId: string, _uid: string): Promise<void> {
+  if (!getSupabaseClient()) return;
   const cleanId = sanitizeId(messageId, 'dm');
-  const path = `directMessages/${cleanId}`;
   try {
-    await updateDoc(doc(db, 'directMessages', cleanId), {
-      readByUserIds: arrayUnion(uid),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    // Nếu thông báo là dữ liệu mẫu cục bộ chưa có trên Firestore thì bỏ qua nhẹ nhàng
-    if (error instanceof Error && error.message.includes('No document to update')) {
-      return;
-    }
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    await markDirectMessageReadSelf(cleanId);
+  } catch {
+    // Non-fatal for local-only messages
   }
 }
 
@@ -1418,6 +1433,20 @@ export function firestoreDocToProject(
   };
 }
 
+function parseOptionalIsoMs(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export {
+  buildProjectSupabaseRow,
+  supabaseRowToProject,
+};
+
 export function buildProjectFirestorePayload(
   project: InvestmentProject,
   isCreate: boolean,
@@ -1672,36 +1701,34 @@ export async function seedFundProjectsOnceIfMissing(
 }
 
 export async function createProjectDoc(project: InvestmentProject): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(project.id, 'proj');
   const path = `projects/${cleanId}`;
   try {
-    const payload = buildProjectFirestorePayload({ ...project, id: cleanId }, true);
-    await setDoc(doc(db, 'projects', cleanId), payload);
-    await markProjectsSeedInitialized();
+    const row = buildProjectSupabaseRow({ ...project, id: cleanId });
+    const { error } = await client
+      .from('investment_projects')
+      .upsert(row, { onConflict: 'project_key' });
+    if (error) handleFirestoreError(error, OperationType.CREATE, path);
+    await upsertProjectStatusDoc(cleanId, project.isOpen !== false).catch(() => undefined);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
 export async function updateProjectDoc(project: InvestmentProject): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(project.id, 'proj');
   const path = `projects/${cleanId}`;
-  const ref = doc(db, 'projects', cleanId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      const createPayload = buildProjectFirestorePayload({ ...project, id: cleanId }, true);
-      await setDoc(ref, createPayload);
-    } else {
-      const updatePayload = buildProjectFirestorePayload({ ...project, id: cleanId }, false);
-      await updateDoc(ref, updatePayload);
-    }
-    await markProjectsSeedInitialized();
-    try {
-      await upsertProjectStatusDoc(cleanId, project.isOpen !== false);
-    } catch {
-      // Non-fatal: legacy status mirror
-    }
+    const row = buildProjectSupabaseRow({ ...project, id: cleanId });
+    const { error } = await client
+      .from('investment_projects')
+      .upsert(row, { onConflict: 'project_key' });
+    if (error) handleFirestoreError(error, OperationType.UPDATE, path);
+    await upsertProjectStatusDoc(cleanId, project.isOpen !== false).catch(() => undefined);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1721,13 +1748,21 @@ export async function updateProjectScheduleDoc(
   patch: ProjectSchedulePatch,
   fallbackProject?: InvestmentProject,
 ): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(projectId, 'proj');
   const path = `projects/${cleanId}`;
-  const ref = doc(db, 'projects', cleanId);
+  const toIsoOrNull = (val: number | null | undefined): string | null =>
+    typeof val === 'number' && Number.isFinite(val) && val > 0 ? new Date(Math.round(val)).toISOString() : null;
+
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      if (!fallbackProject) return;
+    const { data: existingRow } = await client
+      .from('investment_projects')
+      .select('project_key')
+      .eq('project_key', cleanId)
+      .maybeSingle();
+
+    if (!existingRow && fallbackProject) {
       const merged: InvestmentProject = {
         ...fallbackProject,
         id: cleanId,
@@ -1748,45 +1783,42 @@ export async function updateProjectScheduleDoc(
               ? patch.lastAutoEventKey
               : fallbackProject.lastAutoEventKey,
       };
-      await setDoc(ref, buildProjectFirestorePayload(merged, true));
-      await markProjectsSeedInitialized();
-    } else {
-      const updatePayload: Record<string, unknown> = {
-        updatedAt: serverTimestamp(),
-      };
-      if (patch.isOpen !== undefined) {
-        updatePayload.isOpen = Boolean(patch.isOpen);
+      const { error } = await client
+        .from('investment_projects')
+        .upsert(buildProjectSupabaseRow(merged), { onConflict: 'project_key' });
+      if (error) handleFirestoreError(error, OperationType.WRITE, path);
+    } else if (existingRow) {
+      const updatePayload: Record<string, unknown> = {};
+      if (patch.isOpen !== undefined) updatePayload.is_open = Boolean(patch.isOpen);
+      if (patch.scheduledOpenAt !== undefined) {
+        updatePayload.scheduled_open_at = toIsoOrNull(patch.scheduledOpenAt);
       }
-      const applyEpoch = (
-        key: 'scheduledOpenAt' | 'openedAt' | 'autoCloseAt',
-        value: number | null | undefined,
-      ) => {
-        if (value === undefined) return;
-        if (value === null || !Number.isFinite(value) || value <= 0) {
-          updatePayload[key] = deleteField();
-        } else {
-          updatePayload[key] = Math.min(9_999_999_999_999, Math.round(value));
-        }
-      };
-      applyEpoch('scheduledOpenAt', patch.scheduledOpenAt);
-      applyEpoch('openedAt', patch.openedAt);
-      applyEpoch('autoCloseAt', patch.autoCloseAt);
-
+      if (patch.openedAt !== undefined) {
+        updatePayload.opened_at = toIsoOrNull(patch.openedAt);
+      }
+      if (patch.autoCloseAt !== undefined) {
+        updatePayload.auto_close_at = toIsoOrNull(patch.autoCloseAt);
+      }
       if (patch.autoNotifyOnToggle !== undefined) {
-        updatePayload.autoNotifyOnToggle = Boolean(patch.autoNotifyOnToggle);
+        updatePayload.auto_notify_on_toggle = Boolean(patch.autoNotifyOnToggle);
       }
       if (patch.lastAutoEventKey !== undefined) {
-        if (patch.lastAutoEventKey === null || patch.lastAutoEventKey.trim().length === 0) {
-          updatePayload.lastAutoEventKey = deleteField();
-        } else {
-          updatePayload.lastAutoEventKey = clampStr(patch.lastAutoEventKey.trim(), 80);
-        }
+        updatePayload.last_auto_event_key =
+          patch.lastAutoEventKey && patch.lastAutoEventKey.trim().length > 0
+            ? clampStr(patch.lastAutoEventKey.trim(), 80)
+            : null;
       }
-
-      await updateDoc(ref, updatePayload);
+      if (Object.keys(updatePayload).length > 0) {
+        const { error } = await client
+          .from('investment_projects')
+          .update(updatePayload)
+          .eq('project_key', cleanId);
+        if (error) handleFirestoreError(error, OperationType.UPDATE, path);
+      }
     }
+
     if (patch.isOpen !== undefined) {
-      await upsertProjectStatusDoc(cleanId, patch.isOpen);
+      await upsertProjectStatusDoc(cleanId, patch.isOpen).catch(() => undefined);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1822,13 +1854,18 @@ export async function updateProjectImagesDoc(
   patch: { image?: string; panoramaImage?: string | null },
   fallbackProject?: InvestmentProject,
 ): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const cleanId = sanitizeId(projectId, 'proj');
   const path = `projects/${cleanId}`;
-  const ref = doc(db, 'projects', cleanId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      if (!fallbackProject) return;
+    const { data: existingRow } = await client
+      .from('investment_projects')
+      .select('project_key')
+      .eq('project_key', cleanId)
+      .maybeSingle();
+
+    if (!existingRow && fallbackProject) {
       const merged: InvestmentProject = {
         ...fallbackProject,
         id: cleanId,
@@ -1838,29 +1875,34 @@ export async function updateProjectImagesDoc(
             ? undefined
             : patch.panoramaImage ?? fallbackProject.panoramaImage,
       };
-      await setDoc(ref, buildProjectFirestorePayload(merged, true));
-      await markProjectsSeedInitialized();
+      const { error } = await client
+        .from('investment_projects')
+        .upsert(buildProjectSupabaseRow(merged), { onConflict: 'project_key' });
+      if (error) handleFirestoreError(error, OperationType.UPDATE, path);
       return;
     }
 
-    const updatePayload: Record<string, unknown> = {
-      updatedAt: serverTimestamp(),
-    };
+    const updatePayload: Record<string, unknown> = {};
     if (typeof patch.image === 'string' && patch.image.trim().length > 0 && patch.image.length <= 320_000) {
-      updatePayload.image = patch.image.trim();
+      updatePayload.image_url = patch.image.trim();
     }
     if (patch.panoramaImage === null) {
-      updatePayload.panoramaImage = deleteField();
+      updatePayload.panorama_image = null;
     } else if (
       typeof patch.panoramaImage === 'string' &&
       patch.panoramaImage.trim().length > 0 &&
       patch.panoramaImage.length <= 320_000
     ) {
-      updatePayload.panoramaImage = patch.panoramaImage.trim();
+      updatePayload.panorama_image = patch.panoramaImage.trim();
     }
 
-    await updateDoc(ref, updatePayload);
-    await markProjectsSeedInitialized();
+    if (Object.keys(updatePayload).length > 0) {
+      const { error } = await client
+        .from('investment_projects')
+        .update(updatePayload)
+        .eq('project_key', cleanId);
+      if (error) handleFirestoreError(error, OperationType.UPDATE, path);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1896,6 +1938,8 @@ export async function upsertCskhQuickRepliesConfigDoc(payload: {
   customerReplies: string[];
   adminReplies: string[];
 }): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const path = `appConfig/${CSKH_QUICK_REPLIES_CONFIG_ID}`;
   const customerReplies = payload.customerReplies
     .map((s) => clampStr(s.trim(), 120))
@@ -1907,12 +1951,18 @@ export async function upsertCskhQuickRepliesConfigDoc(payload: {
     .slice(0, 12);
 
   try {
-    await setDoc(cskhQuickRepliesDocRef(), {
-      id: CSKH_QUICK_REPLIES_CONFIG_ID,
-      customerReplies: customerReplies.length > 0 ? customerReplies : ['Nạp tiền VNĐ'],
-      adminReplies: adminReplies.length > 0 ? adminReplies : ['Admin đã tiếp nhận yêu cầu của bạn.'],
-      updatedAt: serverTimestamp(),
-    });
+    const { error } = await client.from('app_settings').upsert(
+      {
+        setting_key: CSKH_QUICK_REPLIES_CONFIG_ID,
+        value: {
+          customerReplies: customerReplies.length > 0 ? customerReplies : ['Nạp tiền VNĐ'],
+          adminReplies:
+            adminReplies.length > 0 ? adminReplies : ['Admin đã tiếp nhận yêu cầu của bạn.'],
+        },
+      },
+      { onConflict: 'setting_key' },
+    );
+    if (error) handleFirestoreError(error, OperationType.WRITE, path);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1940,6 +1990,8 @@ export function firestoreDocToQuickRepliesConfig(data: Record<string, unknown>):
 }
 
 export async function upsertReferralConfigDoc(config: ReferralConfig): Promise<void> {
+  const client = getSupabaseClient();
+  if (!client) return;
   const path = `appConfig/${REFERRAL_CONFIG_ID}`;
   const codes = Array.from(
     new Set(
@@ -1950,12 +2002,17 @@ export async function upsertReferralConfigDoc(config: ReferralConfig): Promise<v
   ).slice(0, 20);
 
   try {
-    await setDoc(referralConfigDocRef(), {
-      id: REFERRAL_CONFIG_ID,
-      codes: codes.length > 0 ? codes : ['V-ECU'],
-      required: Boolean(config.required),
-      updatedAt: serverTimestamp(),
-    });
+    const { error } = await client.from('app_settings').upsert(
+      {
+        setting_key: REFERRAL_CONFIG_ID,
+        value: {
+          codes: codes.length > 0 ? codes : ['V-ECU'],
+          required: Boolean(config.required),
+        },
+      },
+      { onConflict: 'setting_key' },
+    );
+    if (error) handleFirestoreError(error, OperationType.WRITE, path);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

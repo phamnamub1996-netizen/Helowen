@@ -4,6 +4,7 @@ import {
   BellRing,
   CheckCircle2,
   Download,
+  ExternalLink,
   PlusSquare,
   Send,
   Share,
@@ -15,6 +16,8 @@ import {
   getBackgroundPushStatus,
   getDeferredInstallPrompt,
   initPwaInstallCapture,
+  isAndroidDevice,
+  isInAppBrowser,
   isIosDevice,
   isStandaloneMode,
   registerAppServiceWorker,
@@ -44,6 +47,8 @@ export default function PwaInstallPushBar({
   );
   const [installed, setInstalled] = useState(() => isStandaloneMode());
   const [ios] = useState(() => isIosDevice());
+  const [android] = useState(() => isAndroidDevice());
+  const [inApp] = useState(() => isInAppBrowser());
   const [pushStatus, setPushStatus] = useState<BackgroundPushStatus>('default');
   const [guideOpen, setGuideOpen] = useState(false);
   const [requestingPush, setRequestingPush] = useState(false);
@@ -221,13 +226,19 @@ export default function PwaInstallPushBar({
             <button
               type="button"
               onClick={handleInstallClick}
-              className="inline-flex min-h-[40px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl bg-brand-deep px-3 py-2 text-center text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-white shadow-xs transition hover:bg-brand active:scale-[0.98] sm:w-auto sm:flex-1"
+              className="inline-flex min-h-[44px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl bg-brand-deep px-3 py-2 text-center text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-white shadow-xs transition hover:bg-brand active:scale-[0.98] sm:w-auto sm:flex-1"
             >
               <Download size={14} strokeWidth={2.2} className="shrink-0" />
-              <span className="truncate">Thêm VinClub vào màn hình chính</span>
+              <span className="truncate">
+                {ios
+                  ? 'Thêm vào màn hình chính (iPhone)'
+                  : android
+                    ? 'Cài ứng dụng VinClub (Android)'
+                    : 'Thêm VinClub vào màn hình chính'}
+              </span>
             </button>
           ) : (
-            <span className="inline-flex min-h-[40px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-50 px-3 py-2 text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-emerald-700 ring-1 ring-emerald-200 sm:w-auto sm:flex-1">
+            <span className="inline-flex min-h-[44px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-50 px-3 py-2 text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-emerald-700 ring-1 ring-emerald-200 sm:w-auto sm:flex-1">
               <CheckCircle2 size={14} className="shrink-0" />
               <span className="truncate">Đã cài trên màn hình chính</span>
             </span>
@@ -238,7 +249,7 @@ export default function PwaInstallPushBar({
               type="button"
               disabled={requestingPush}
               onClick={() => void handleEnablePush()}
-              className="inline-flex min-h-[40px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl border border-brand/25 bg-white px-3 py-2 text-center text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-brand-deep transition hover:bg-mint/40 active:scale-[0.98] disabled:opacity-60 sm:w-auto sm:flex-1"
+              className="inline-flex min-h-[44px] w-full min-w-0 items-center justify-center gap-1.5 rounded-xl border border-brand/25 bg-white px-3 py-2 text-center text-[clamp(0.76rem,3.3vw,0.82rem)] font-semibold text-brand-deep transition hover:bg-mint/40 active:scale-[0.98] disabled:opacity-60 sm:w-auto sm:flex-1"
             >
               <BellRing size={14} strokeWidth={2.1} className="shrink-0 text-brand" />
               <span className="truncate">
@@ -247,7 +258,7 @@ export default function PwaInstallPushBar({
             </button>
           ) : (
             <div className="flex w-full items-center gap-2 sm:w-auto sm:flex-1">
-              <span className="inline-flex min-h-[40px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-50 px-3 py-2 text-[clamp(0.74rem,3.2vw,0.8rem)] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+              <span className="inline-flex min-h-[44px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-50 px-3 py-2 text-[clamp(0.74rem,3.2vw,0.8rem)] font-semibold text-emerald-700 ring-1 ring-emerald-200">
                 <CheckCircle2 size={14} className="shrink-0" />
                 <span className="truncate">Đã bật thông báo nền</span>
               </span>
@@ -255,7 +266,7 @@ export default function PwaInstallPushBar({
                 type="button"
                 disabled={testingPush}
                 onClick={() => void handleTestBackgroundPush()}
-                className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-brand/25 bg-white px-3 py-2 text-[12.5px] font-semibold text-brand-deep transition hover:bg-mint/40 active:scale-[0.98] disabled:opacity-60"
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-brand/25 bg-white px-3 py-2 text-[12.5px] font-semibold text-brand-deep transition hover:bg-mint/40 active:scale-[0.98] disabled:opacity-60"
               >
                 <Send size={13} className="shrink-0 text-brand" />
                 <span>{testingPush ? 'Đang hẹn...' : 'Thử (5s)'}</span>
@@ -297,11 +308,22 @@ export default function PwaInstallPushBar({
                 type="button"
                 aria-label="Đóng hướng dẫn"
                 onClick={() => setGuideOpen(false)}
-                className="grid size-8 shrink-0 place-items-center rounded-full text-muted hover:bg-slate-100"
+                className="grid size-10 shrink-0 place-items-center rounded-full text-muted hover:bg-slate-100"
               >
-                <X size={16} />
+                <X size={18} />
               </button>
             </div>
+
+            {inApp && (
+              <div className="mt-3.5 flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-[12.5px] text-amber-900">
+                <ExternalLink size={15} className="mt-0.5 shrink-0 text-amber-700" />
+                <p className="leading-snug">
+                  {ios
+                    ? 'Bạn đang mở trong trình duyệt Zalo/Facebook/Messenger. Hãy chọn "Mở bằng Safari" ở góc phải để thêm VinClub vào Màn hình chính iPhone.'
+                    : 'Bạn đang mở trong trình duyệt Zalo/Facebook. Hãy bấm menu ⋮ và chọn "Mở bằng Chrome" để cài đặt ứng dụng nhanh 1 chạm.'}
+                </p>
+              </div>
+            )}
 
             {ios ? (
               <ol className="mt-4 space-y-2.5 text-[13px] text-slate-700">
