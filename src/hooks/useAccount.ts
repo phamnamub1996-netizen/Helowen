@@ -19,7 +19,9 @@ import {
   fetchSupabaseDirectMessages,
   fetchSupabaseMyProfile,
   fetchSupabaseProjects,
+  fetchSupabaseProjectStatuses,
 } from '../lib/supabaseData';
+import { mergeVisibleMemberProjects } from '../lib/projectCatalogMerge';
 import {
   OperationType,
   auth,
@@ -1294,26 +1296,28 @@ export function useAccount() {
 
     const syncFromSupabase = async () => {
       try {
-        const [profile, remoteProjects, remoteCskh, remoteDirectMessages, remoteAppSettings] =
-          await Promise.all([
-            fetchSupabaseMyProfile(),
-            fetchSupabaseProjects(),
-            fetchSupabaseCskhMessages(100),
-            fetchSupabaseDirectMessages(80),
-            fetchSupabaseAppSettings(),
-          ]);
+        const [
+          profile,
+          remoteProjects,
+          remoteProjectStatuses,
+          remoteCskh,
+          remoteDirectMessages,
+          remoteAppSettings,
+        ] = await Promise.all([
+          fetchSupabaseMyProfile(),
+          fetchSupabaseProjects(),
+          fetchSupabaseProjectStatuses(),
+          fetchSupabaseCskhMessages(100),
+          fetchSupabaseDirectMessages(80),
+          fetchSupabaseAppSettings(),
+        ]);
         if (cancelled) return;
 
-        const mappedProjects =
-          remoteProjects.length > 0
-            ? remoteProjects.map((row) => supabaseRowToProject(row as Record<string, unknown>))
-            : null;
-        const nextProjectStatuses: Record<string, boolean> | null = mappedProjects
-          ? mappedProjects.reduce<Record<string, boolean>>((acc, p) => {
-              acc[p.id] = p.isOpen !== false;
-              return acc;
-            }, {})
-          : null;
+        const mappedRemoteProjects = remoteProjects.map((row) =>
+          supabaseRowToProject(row as Record<string, unknown>),
+        );
+        const hasRemoteCatalogSignal =
+          mappedRemoteProjects.length > 0 || Object.keys(remoteProjectStatuses).length > 0;
 
         const quickRepliesPayload = remoteAppSettings[CSKH_QUICK_REPLIES_CONFIG_ID];
         const parsedQuickReplies = quickRepliesPayload
@@ -1324,24 +1328,34 @@ export function useAccount() {
           ? firestoreDocToReferralConfig(referralPayload)
           : null;
 
-        if (mappedProjects || parsedQuickReplies || parsedReferral) {
-          commitShared((prev) => ({
-            ...prev,
-            ...(mappedProjects && nextProjectStatuses
-              ? {
-                  projects: mappedProjects,
-                  projectsInitialized: true,
-                  projectStatuses: nextProjectStatuses,
-                }
-              : {}),
-            ...(parsedQuickReplies
-              ? {
-                  customerCskhQuickReplies: parsedQuickReplies.customerReplies,
-                  adminCskhQuickReplies: parsedQuickReplies.adminReplies,
-                }
-              : {}),
-            ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
-          }));
+        if (hasRemoteCatalogSignal || parsedQuickReplies || parsedReferral) {
+          commitShared((prev) => {
+            const mergedCatalog = hasRemoteCatalogSignal
+              ? mergeVisibleMemberProjects({
+                  remoteProjects: mappedRemoteProjects,
+                  remoteStatuses: remoteProjectStatuses,
+                  previousProjects: prev.projects,
+                  defaultProjects: DEFAULT_PROJECTS,
+                })
+              : null;
+            return {
+              ...prev,
+              ...(mergedCatalog
+                ? {
+                    projects: mergedCatalog.projects,
+                    projectsInitialized: true,
+                    projectStatuses: mergedCatalog.projectStatuses,
+                  }
+                : {}),
+              ...(parsedQuickReplies
+                ? {
+                    customerCskhQuickReplies: parsedQuickReplies.customerReplies,
+                    adminCskhQuickReplies: parsedQuickReplies.adminReplies,
+                  }
+                : {}),
+              ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
+            };
+          });
         }
 
         if (!profile) return;
@@ -2128,21 +2142,17 @@ export function useAccount() {
 
     const loadPublicCatalogAndSettings = async () => {
       try {
-        const [remoteProjects, remoteSettings] = await Promise.all([
+        const [remoteProjects, remoteProjectStatuses, remoteSettings] = await Promise.all([
           fetchSupabaseProjects(),
+          fetchSupabaseProjectStatuses(),
           fetchSupabaseAppSettings(),
         ]);
         if (cancelled) return;
-        const mappedProjects =
-          remoteProjects.length > 0
-            ? remoteProjects.map((row) => supabaseRowToProject(row as Record<string, unknown>))
-            : null;
-        const nextStatuses = mappedProjects
-          ? mappedProjects.reduce<Record<string, boolean>>((acc, p) => {
-              acc[p.id] = p.isOpen !== false;
-              return acc;
-            }, {})
-          : null;
+        const mappedRemoteProjects = remoteProjects.map((row) =>
+          supabaseRowToProject(row as Record<string, unknown>),
+        );
+        const hasRemoteCatalogSignal =
+          mappedRemoteProjects.length > 0 || Object.keys(remoteProjectStatuses).length > 0;
         const referralPayload = remoteSettings[REFERRAL_CONFIG_ID];
         const parsedReferral = referralPayload
           ? firestoreDocToReferralConfig(referralPayload)
@@ -2150,24 +2160,34 @@ export function useAccount() {
         const quickPayload = remoteSettings[CSKH_QUICK_REPLIES_CONFIG_ID];
         const parsedQuick = quickPayload ? firestoreDocToQuickRepliesConfig(quickPayload) : null;
 
-        if (mappedProjects || parsedReferral || parsedQuick) {
-          commitShared((prev) => ({
-            ...prev,
-            ...(mappedProjects && nextStatuses
-              ? {
-                  projects: mappedProjects,
-                  projectsInitialized: true,
-                  projectStatuses: nextStatuses,
-                }
-              : {}),
-            ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
-            ...(parsedQuick
-              ? {
-                  customerCskhQuickReplies: parsedQuick.customerReplies,
-                  adminCskhQuickReplies: parsedQuick.adminReplies,
-                }
-              : {}),
-          }));
+        if (hasRemoteCatalogSignal || parsedReferral || parsedQuick) {
+          commitShared((prev) => {
+            const mergedCatalog = hasRemoteCatalogSignal
+              ? mergeVisibleMemberProjects({
+                  remoteProjects: mappedRemoteProjects,
+                  remoteStatuses: remoteProjectStatuses,
+                  previousProjects: prev.projects,
+                  defaultProjects: DEFAULT_PROJECTS,
+                })
+              : null;
+            return {
+              ...prev,
+              ...(mergedCatalog
+                ? {
+                    projects: mergedCatalog.projects,
+                    projectsInitialized: true,
+                    projectStatuses: mergedCatalog.projectStatuses,
+                  }
+                : {}),
+              ...(parsedReferral ? { referralConfig: parsedReferral } : {}),
+              ...(parsedQuick
+                ? {
+                    customerCskhQuickReplies: parsedQuick.customerReplies,
+                    adminCskhQuickReplies: parsedQuick.adminReplies,
+                  }
+                : {}),
+            };
+          });
         }
       } catch {
         // Giữ cấu hình mặc định nếu chưa có kết nối

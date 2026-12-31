@@ -238,6 +238,22 @@ export async function fetchSupabaseProjects() {
   return data ?? [];
 }
 
+export async function fetchSupabaseProjectStatuses(): Promise<Record<string, boolean>> {
+  const client = getSupabaseClient();
+  if (!client) return {};
+  const { data, error } = await client
+    .from('project_statuses')
+    .select('project_key, is_open');
+  if (error || !Array.isArray(data)) return {};
+  const map: Record<string, boolean> = {};
+  for (const row of data) {
+    if (row && typeof row.project_key === 'string' && typeof row.is_open === 'boolean') {
+      map[row.project_key] = row.is_open;
+    }
+  }
+  return map;
+}
+
 export async function fetchSupabaseMyProfile() {
   const client = getSupabaseClient();
   if (!client) return null;

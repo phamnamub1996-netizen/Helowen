@@ -1,7 +1,7 @@
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import {
   BadgeCheck, Check, ChevronRight, Copy, CreditCard, Crown, FileBadge, FilePenLine, Gem, Headset, History,
-  IdCard, Loader2, LogOut, Mail, Move3d, RefreshCw, Settings, ShieldCheck, Ticket, UserRound, type LucideIcon,
+  IdCard, Loader2, LogOut, Mail, MessageCircle, Move3d, RefreshCw, Settings, ShieldCheck, Ticket, UserRound, type LucideIcon,
 } from 'lucide-react';
 import { getTier } from '../data/tiers.js';
 
@@ -12,6 +12,11 @@ import { initials } from '../lib/format';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { Account } from '../hooks/useAccount';
 import { NotificationBell } from './VinClubNotifications';
+import {
+  isExternalChatConfigured,
+  openExternalSupportChat,
+  subscribeExternalChatUnread,
+} from '../lib/externalSupportChat';
 
 const InboxPage = lazyWithRetry(() => import('./InboxPage'), 'profile-inbox');
 const ContractsPage = lazyWithRetry(() => import('./profile/ContractsPage'), 'profile-contracts');
@@ -63,6 +68,7 @@ interface MenuItem {
   statusText?: string;
   statusTone?: 'success' | 'warn' | 'muted';
   danger?: boolean;
+  trailingAction?: ReactNode;
 }
 
 const headerButton =
@@ -79,12 +85,12 @@ function MenuSection({ title, items }: { title: string; items: MenuItem[] }) {
     <section className="rounded-2xl bg-white px-3 pt-3 pb-1 shadow-sm">
       <h2 className="text-[13.5px] font-bold tracking-tight text-brand-deep">{title}</h2>
       <ul className="divide-y divide-brand/10">
-        {items.map(({ label, icon: Icon, onSelect, completed, statusText, statusTone = 'muted', danger }) => (
-          <li key={label} className="min-w-0">
+        {items.map(({ label, icon: Icon, onSelect, completed, statusText, statusTone = 'muted', danger, trailingAction }) => (
+          <li key={label} className="flex min-w-0 items-center gap-2">
             <button
               type="button"
               onClick={onSelect}
-              className={`flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-lg py-1 text-left text-[clamp(0.84rem,3.7vw,0.9375rem)] transition-colors active:bg-mint sm:gap-3 ${
+              className={`flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-lg py-1 text-left text-[clamp(0.84rem,3.7vw,0.9375rem)] transition-colors active:bg-mint sm:gap-3 ${
                 danger ? 'text-red-600' : ''
               }`}
             >
@@ -104,8 +110,11 @@ function MenuSection({ title, items }: { title: string; items: MenuItem[] }) {
                   className="shrink-0 fill-emerald-600 text-white"
                 />
               )}
-              {!danger && <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-brand" />}
+              {!danger && !trailingAction && (
+                <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-brand" />
+              )}
             </button>
+            {trailingAction}
           </li>
         ))}
       </ul>
@@ -129,16 +138,29 @@ export default function ProfilePage({
   const tier = getTier(member.tier);
   const [copied, setCopied] = useState(false);
   const [kycReturnView, setKycReturnView] = useState<ProfileView | null>(null);
+  const [crispUnreadCount, setCrispUnreadCount] = useState(0);
 
   const pendingDepositCount = (account.history ?? []).filter(
     (entry) => (entry.kind === 'deposit' || entry.points > 0) && entry.status === 'pending',
   ).length;
+
+  useEffect(() => subscribeExternalChatUnread(setCrispUnreadCount), []);
 
   useEffect(() => {
     if (!copied) return undefined;
     const timer = setTimeout(() => setCopied(false), 1500);
     return () => clearTimeout(timer);
   }, [copied]);
+
+  const handleOpenCrispChat = () => {
+    const opened = openExternalSupportChat();
+    if (!opened) {
+      onOpenChat();
+      if (!isExternalChatConfigured()) {
+        onNotify('Đang mở khung chat CSKH trực tuyến 24/7');
+      }
+    }
+  };
 
   const handleCopy = async () => {
     const ok = await copyText(member.memberCode);
@@ -220,7 +242,28 @@ export default function ProfilePage({
           icon: Mail,
           onSelect: () => onViewChange('inbox'),
         },
-        { label: 'Trung tâm trợ giúp & CSKH 24/7', icon: Headset, onSelect: onOpenChat },
+        {
+          label: 'Trung tâm trợ giúp & CSKH 24/7',
+          icon: Headset,
+          onSelect: () => onOpenChat(),
+          trailingAction: (
+            <button
+              type="button"
+              onClick={handleOpenCrispChat}
+              aria-label="Mở khung nhắn tin hỗ trợ Crisp"
+              title="Nhắn tin trực tuyến qua Crisp"
+              className="relative inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl bg-ocean-cta px-3 text-[12px] font-semibold text-white shadow-xs transition hover:brightness-105 active:scale-95"
+            >
+              <MessageCircle size={16} strokeWidth={2.1} className="shrink-0" aria-hidden="true" />
+              <span>Crisp</span>
+              {crispUnreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 grid min-w-[18px] h-[18px] place-items-center rounded-full bg-red-600 px-1 text-[10px] font-bold text-white tabular-nums ring-2 ring-white">
+                  {crispUnreadCount > 99 ? '99+' : crispUnreadCount}
+                </span>
+              )}
+            </button>
+          ),
+        },
         ...(account.isAdminAccess && onOpenAdmin
           ? [{ label: 'Mở trang Quản trị viên', icon: ShieldCheck, onSelect: onOpenAdmin }]
           : []),

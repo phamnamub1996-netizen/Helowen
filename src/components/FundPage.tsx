@@ -371,7 +371,7 @@ export default function FundPage({
       <div className="flex flex-wrap items-baseline justify-between gap-2 pt-1">
         <div>
           <h3 className="font-display text-[17.5px] font-extrabold tracking-[-0.015em] text-brand-deep">
-            Gói chứng chỉ Quỹ VinGroup đang mở
+            Danh sách gói chứng chỉ Quỹ VinGroup
           </h3>
           <p className="text-[12.5px] font-normal text-muted">
             Chọn gói phù hợp kỳ hạn để ký hợp đồng điện tử trực tiếp bằng VNĐ

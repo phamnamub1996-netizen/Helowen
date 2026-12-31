@@ -19,6 +19,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { Account } from '../hooks/useAccount';
+import { PROJECTS_BY_BRAND } from '../data/projects';
 import ContractDocument from './ContractDocument';
 import EcosystemMap from './EcosystemMap';
 import Panorama360Viewer from './Panorama360Viewer';
@@ -105,8 +106,34 @@ export default function EcosystemInvestmentPage({
 }: EcosystemInvestmentPageProps) {
   const projects = useMemo(() => {
     const matched = account.projects.filter((p) => p.brand === brand);
-    return matched.length > 0 ? matched : fallbackProjects;
-  }, [account.projects, brand, fallbackProjects]);
+    const brandDefaults =
+      fallbackProjects.length > 0 ? fallbackProjects : (PROJECTS_BY_BRAND[brand] ?? []);
+    const statuses = account.projectStatuses ?? {};
+
+    if (matched.length === 0) {
+      return brandDefaults.map((project, index) => ({
+        ...project,
+        isOpen:
+          typeof statuses[project.id] === 'boolean'
+            ? statuses[project.id]
+            : false,
+        sortOrder: project.sortOrder ?? index,
+      }));
+    }
+
+    const matchedIds = new Set(matched.map((p) => p.id));
+    const missingClosedDefaults = brandDefaults
+      .filter((p) => !matchedIds.has(p.id) && statuses[p.id] === false)
+      .map((p, idx) => ({
+        ...p,
+        isOpen: false,
+        sortOrder: p.sortOrder ?? matched.length + idx,
+      }));
+
+    return [...matched, ...missingClosedDefaults].sort(
+      (a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999),
+    );
+  }, [account.projects, account.projectStatuses, brand, fallbackProjects]);
   const [step, setStep] = useState<'list' | 'detail' | 'contract' | 'success'>('list');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const selectedProject = useMemo(
@@ -458,7 +485,7 @@ export default function EcosystemInvestmentPage({
                     className={`group flex flex-col overflow-hidden rounded-2xl border bg-white transition duration-200 ${
                       openPkg
                         ? 'cursor-pointer border-brand/15 shadow-xs hover:border-aqua/60 hover:shadow-md'
-                        : 'cursor-not-allowed border-brand-deep/10 opacity-85'
+                        : 'cursor-not-allowed border-brand-deep/15 opacity-95 shadow-2xs'
                     }`}
                   >
                     {/* 1. Ảnh dự án 16:9 với toàn bộ thông tin dự án hiển thị trực tiếp lên ảnh */}
@@ -468,7 +495,7 @@ export default function EcosystemInvestmentPage({
                         alt={project.name}
                         referrerPolicy="no-referrer"
                         className={`size-full object-cover transition duration-500 ${
-                          openPkg ? 'group-hover:scale-[1.03]' : 'grayscale'
+                          openPkg ? 'group-hover:scale-[1.03]' : 'grayscale-[35%]'
                         }`}
                       />
 
